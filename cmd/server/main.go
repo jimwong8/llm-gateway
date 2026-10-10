@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -55,6 +56,35 @@ func semanticCachePeriodicSave(cache semantic.L2Cache, stop <-chan struct{}) {
 			return
 		}
 	}
+}
+
+// loadActiveChannels reads ACTIVE channel rows from the database and turns them
+// into (a) provider registrations for the runtime registry and (b) router
+// bindings. It is shared by the startup path and by the live reload path
+// (POST /admin/channels/reload + the reconcile loop), so freeze/unfreeze and
+// console edits reach the running process without a restart.
+func loadActiveChannels(ctx context.Context, store *admin.Store, timeoutSec int, timeout time.Duration) ([]providers.ChannelRegistration, []router.Channel, int, error) {
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	channels, err := store.ListChannels(cctx)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	regs := make([]providers.ChannelRegistration, 0, len(channels))
+	routerChannels := make([]router.Channel, 0, len(channels))
+	active := 0
+	for _, ch := range channels {
+		if strings.ToLower(strings.TrimSpace(ch.Status)) != "active" {
+			continue
+		}
+		active++
+		provider := providers.NewNamedOpenAIProvider(ch.ID, ch.BaseURL, ch.APIKey, timeoutSec)
+		for _, model := range ch.Models {
+			regs = append(regs, providers.ChannelRegistration{ChannelID: ch.ID, Model: model, Provider: provider})
+			routerChannels = append(routerChannels, router.Channel{ID: ch.ID, Provider: ch.Provider, Model: model, Task: "general", Enabled: true, Priority: ch.Weight, Weight: float64(ch.Weight), Tags: ch.Tags})
+		}
+	}
+	return regs, routerChannels, active, nil
 }
 
 func main() {
@@ -110,9 +140,15 @@ func main() {
 					if p.SafeWindow <= 0 {
 						continue
 					}
-					// Sanity guard: reject absurdly small safe windows for long-context models.
-					// A bad probe that writes 5333 for a 1M model causes spurious 413s (e.g. glm-5.2).
-					if p.ContextWindow >= 900000 && p.SafeWindow < 50000 {
+					// Sanity guard: probe measurements are LOWER BOUNDS, not ceilings.
+					// A probe that succeeds at N tokens only proves >=N works; treating N
+					// as the safe window caused spurious 413s (deepseek-v4-flash/glm-5.2/
+					// sensenova-6.8-flash-lite all hit 5333 in Oct 2026, killing every
+					// api_server turn with system prompt + tools ~= 35K tokens).
+					// Guard: any probe-derived window < 50K is implausible for chat
+					// models and is rejected regardless of declared context_window
+					// (the old 1M-only guard missed models with unknown windows).
+					if p.SafeWindow < 50000 {
 						rejectedBadWindows[modelKey] = p.SafeWindow
 						slog.Warn("rejected implausibly small safe context window",
 							"model", p.Model,
@@ -221,26 +257,14 @@ func main() {
 	}
 	// Register active database channels as isolated providers.
 	if adminStore != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		channels, listErr := adminStore.ListChannels(ctx)
-		cancel()
+		regs, routerChannels, activeChannels, listErr := loadActiveChannels(context.Background(), adminStore, cfg.OpenAITimeoutSec, 10*time.Second)
 		if listErr != nil {
 			slog.Warn("failed to list channels for registry", "err", listErr)
 		} else {
-			routerChannels := make([]router.Channel, 0)
-			for _, ch := range channels {
-				if strings.ToLower(strings.TrimSpace(ch.Status)) != "active" {
-					continue
-				}
-				provider := providers.NewNamedOpenAIProvider(ch.ID, ch.BaseURL, ch.APIKey, cfg.OpenAITimeoutSec)
-				for _, model := range ch.Models {
-					registry.RegisterChannelModel(ch.ID, model, provider)
-					routerChannels = append(routerChannels, router.Channel{ID: ch.ID, Provider: ch.Provider, Model: model, Task: "general", Enabled: true, Priority: ch.Weight, Weight: float64(ch.Weight), Tags: ch.Tags})
-				}
-			}
+			registry.ReplaceChannelRegistry(regs)
 			modelRouter.SetChannels(routerChannels)
 			for _, model := range defaultPool {
-			registry.CleanupStaleGates()
+				registry.CleanupStaleGates()
 				channel, ok := registry.PreferredChannelForModel(model)
 				if !ok {
 					slog.Error("default model has no registered execution channel", "model", model)
@@ -248,7 +272,7 @@ func main() {
 					slog.Info("registered default model channel", "model", model, "channel", channel)
 				}
 			}
-			slog.Info("registered active channels", "count", len(channels), "router_bindings", len(routerChannels))
+			slog.Info("registered active channels", "count", activeChannels, "router_bindings", len(routerChannels))
 		}
 	}
 
@@ -330,22 +354,13 @@ func main() {
 	}
 	// Runtime config replay may replace router channels; re-apply the
 	// database-backed active channel bindings as the final startup source.
+	var channelReloader func(context.Context) (map[string]any, error)
 	if adminStore != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		channels, listErr := adminStore.ListChannels(ctx)
-		cancel()
+		regs, routerChannels, activeChannels, listErr := loadActiveChannels(context.Background(), adminStore, cfg.OpenAITimeoutSec, 10*time.Second)
 		if listErr != nil {
 			slog.Warn("failed to refresh channels after runtime replay", "err", listErr)
 		} else {
-			routerChannels := make([]router.Channel, 0)
-			for _, ch := range channels {
-				if strings.ToLower(strings.TrimSpace(ch.Status)) != "active" {
-					continue
-				}
-				for _, model := range ch.Models {
-					routerChannels = append(routerChannels, router.Channel{ID: ch.ID, Provider: ch.Provider, Model: model, Task: "general", Enabled: true, Priority: ch.Weight, Weight: float64(ch.Weight), Tags: ch.Tags})
-				}
-			}
+			registry.ReplaceChannelRegistry(regs)
 			modelRouter.SetChannels(routerChannels)
 			poolModels := strings.Split(cfg.DefaultModelPool, ",")
 			bound := make([]string, 0)
@@ -357,7 +372,76 @@ func main() {
 					}
 				}
 			}
-			slog.Info("refreshed active channels after runtime replay", "router_bindings", len(routerChannels), "default_pool_bound", len(bound), "default_pool_channels", bound)
+			slog.Info("refreshed active channels after runtime replay", "active_channels", activeChannels, "router_bindings", len(routerChannels), "default_pool_bound", len(bound), "default_pool_channels", bound)
+		}
+
+		// Live hot-reload: re-read channels and swap registry + router bindings.
+		// Used by POST /admin/channels/reload and by the reconcile loop below.
+		channelReloader = func(ctx context.Context) (map[string]any, error) {
+			regs, routerChannels, activeChannels, err := loadActiveChannels(ctx, adminStore, cfg.OpenAITimeoutSec, 10*time.Second)
+			if err != nil {
+				return nil, err
+			}
+			registry.ReplaceChannelRegistry(regs)
+			modelRouter.SetChannels(routerChannels)
+			bound := map[string]string{}
+			unbound := make([]string, 0)
+			for _, model := range defaultPool {
+				if id, ok := registry.ChannelForModelAt(model, 0); ok {
+					bound[model] = id
+				} else {
+					unbound = append(unbound, model)
+				}
+			}
+			return map[string]any{
+				"active_channels": activeChannels,
+				"router_bindings": len(routerChannels),
+				"pool_bound":      len(bound),
+				"pool_binding":    bound,
+				"unbound_models":  unbound,
+			}, nil
+		}
+
+		// Reconcile loop: health-checker only edits the channels table, and the
+		// gateway used to load channels once at startup — so a freeze/unfreeze
+		// needed a manual restart. Compare a cheap channel signature and reload
+		// only when it changes. CHANNEL_RECONCILE_SEC=0 disables the loop.
+		reconcileSec := 60
+		if v := strings.TrimSpace(os.Getenv("CHANNEL_RECONCILE_SEC")); v != "" {
+			if n, convErr := strconv.Atoi(v); convErr == nil && n >= 0 {
+				reconcileSec = n
+			}
+		}
+		if reconcileSec > 0 {
+			go func() {
+				ticker := time.NewTicker(time.Duration(reconcileSec) * time.Second)
+				defer ticker.Stop()
+				last := ""
+				if sig, err := adminStore.ChannelSignature(context.Background()); err == nil {
+					last = sig
+				}
+				for range ticker.C {
+					ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+					sig, err := adminStore.ChannelSignature(ctx)
+					if err != nil {
+						cancel()
+						continue
+					}
+					if sig == last {
+						cancel()
+						continue
+					}
+					summary, rerr := channelReloader(ctx)
+					cancel()
+					if rerr != nil {
+						slog.Warn("channel reconcile failed", "err", rerr)
+						continue
+					}
+					last = sig
+					slog.Info("channel reconcile reloaded", "signature", sig, "summary", summary)
+				}
+			}()
+			slog.Info("channel reconcile loop started", "interval_sec", reconcileSec)
 		}
 	}
 
@@ -421,6 +505,9 @@ func main() {
 	}
 	if chatStore != nil {
 		srv = srv.WithChatStore(chatStore)
+	}
+	if channelReloader != nil {
+		srv = srv.WithChannelReloader(channelReloader)
 	}
 	srv = srv.WithBroadcastAdminHandler(httpserver.NewBroadcastAdminHandler(broadcastStore))
 	srv = srv.WithMod1Scorer(billingStore)
