@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -133,6 +134,72 @@ func (r *Registry) RegisterChannelModel(channelID, model string, provider Provid
 	r.channelModelsList[cid] = append(r.channelModelsList[cid], strings.TrimSpace(model))
 }
 
+// ChannelRegistration is one (channel, model, provider) binding loaded from the
+// database. It is the unit consumed by ReplaceChannelRegistry.
+type ChannelRegistration struct {
+	ChannelID string
+	Model     string
+	Provider  Provider
+}
+
+// ReplaceChannelRegistry atomically swaps every DB-backed channel binding.
+//
+// This is what makes the self-healing loop possible: the health-checker (or the
+// admin console) only edits the channels table, while the running gateway used
+// to load channels exactly once at startup. After a replace, a channel that was
+// frozen disappears immediately from model routing (AUTO pool, failover chains,
+// per-channel calls) and an unfrozen one becomes usable without a restart.
+//
+// Built-in named providers and circuit-breaker states of channels that survive
+// the swap are preserved; providers belonging ONLY to dropped channels are
+// removed so `Resolve(name)` cannot hand out a dead channel.
+func (r *Registry) ReplaceChannelRegistry(regs []ChannelRegistration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	previous := r.channelProviders
+	r.channelProviders = make(map[string]Provider, len(regs))
+	r.channelModels = make(map[string][]Provider)
+	r.channelModelIDs = make(map[string][]string)
+	r.channelModelsList = make(map[string][]string)
+	r.channelNext = make(map[string]uint64)
+	for _, reg := range regs {
+		if reg.Provider == nil {
+			continue
+		}
+		cid := strings.TrimSpace(reg.ChannelID)
+		model := strings.TrimSpace(reg.Model)
+		if cid == "" || model == "" {
+			continue
+		}
+		pname := strings.ToLower(strings.TrimSpace(reg.Provider.Name()))
+		r.channelProviders[strings.ToLower(cid)] = reg.Provider
+		if pname != "" {
+			r.providers[pname] = reg.Provider
+			if _, ok := r.states[pname]; !ok {
+				r.states[pname] = &providerState{ProviderHealth: ProviderHealth{Name: reg.Provider.Name(), Type: providerType(reg.Provider.Name()), Enabled: true, Status: "ok"}}
+			}
+		}
+		modelKey := strings.ToLower(model)
+		r.channelModels[modelKey] = append(r.channelModels[modelKey], reg.Provider)
+		r.channelModelIDs[modelKey] = append(r.channelModelIDs[modelKey], cid)
+		r.channelModelsList[cid] = append(r.channelModelsList[cid], model)
+	}
+	for key, p := range previous {
+		if p == nil {
+			continue
+		}
+		if _, kept := r.channelProviders[key]; kept {
+			continue
+		}
+		pname := strings.ToLower(strings.TrimSpace(p.Name()))
+		if pname == "" {
+			continue
+		}
+		delete(r.providers, pname)
+		delete(r.states, pname)
+	}
+}
+
 // ChannelModels returns every model registered for a channel.
 func (r *Registry) ChannelModels(channelID string) []string {
 	r.mu.RLock()
@@ -177,6 +244,57 @@ func (r *Registry) ChannelForModelAt(model string, index int) (string, bool) {
 	return ids[index], true
 }
 
+// channelCooldownKey is the Redis key that holds the shared cooldown of a
+// channel.
+//
+// The cooldown has to be SHARED. The gateway runs three instances behind one
+// nginx, and a SenseNova key that is rate limited is rate limited for all of
+// them: with a per-process map each instance kept discovering the same
+// exhausted key on its own, so a burst of council traffic produced five
+// "channel rate gate" errors in the same second — one per instance and per
+// candidate — instead of one error and a rotation to a key that still had
+// quota. With nine independent SenseNova keys behind the model, the rotation
+// is only worth anything if every instance knows which keys are currently
+// exhausted.
+func channelCooldownKey(id string) string {
+	return "llm-gateway:channel-cooldown:" + strings.ToLower(strings.TrimSpace(id))
+}
+
+// channelCooldownDuration is how long an exhausted channel is skipped. The
+// default matches the previous per-process behaviour.
+func channelCooldownDuration() time.Duration {
+	if v := strings.TrimSpace(os.Getenv("CHANNEL_COOLDOWN_SECONDS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return time.Duration(n) * time.Second
+		}
+	}
+	return 30 * time.Second
+}
+
+// isChannelCoolingDown reports whether the channel is currently skipped.
+// The shared Redis state is checked first; the local map is the fallback
+// when Redis is unavailable.
+func (r *Registry) isChannelCoolingDown(id string) bool {
+	key := strings.ToLower(strings.TrimSpace(id))
+	if r.redis != nil {
+		if n, err := r.redis.Exists(context.Background(), channelCooldownKey(key)).Result(); err == nil && n > 0 {
+			return true
+		}
+	}
+	coolUntil := r.coolDowns[key]
+	return !coolUntil.IsZero() && time.Now().Before(coolUntil)
+}
+
+// markChannelCooldownLocked puts a channel on cooldown locally and in the
+// shared state. The caller holds r.mu.
+func (r *Registry) markChannelCooldownLocked(name string, d time.Duration) {
+	key := strings.ToLower(strings.TrimSpace(name))
+	r.coolDowns[key] = time.Now().Add(d)
+	if r.redis != nil {
+		_ = r.redis.Set(context.Background(), channelCooldownKey(key), "1", d).Err()
+	}
+}
+
 func (r *Registry) PreferredChannelForModel(model string) (string, bool) {
 	modelKey := strings.ToLower(strings.TrimSpace(model))
 	r.mu.Lock()
@@ -201,8 +319,7 @@ func (r *Registry) PreferredChannelForModel(model string) (string, bool) {
 		id := ids[idx]
 		state := r.states[strings.ToLower(strings.TrimSpace(id))]
 		if state == nil || state.OpenedUntil.IsZero() || now.After(state.OpenedUntil) {
-			coolUntil := r.coolDowns[strings.ToLower(strings.TrimSpace(id))]
-			if !coolUntil.IsZero() && now.Before(coolUntil) {
+			if r.isChannelCoolingDown(id) {
 				continue
 			}
 			r.channelNext[modelKey] = uint64((idx + 1) % len(ids))
@@ -256,12 +373,52 @@ func (r *Registry) acquireChannel(ctx context.Context, id string) error {
 	key := strings.ToLower(strings.TrimSpace(id))
 	token := fmt.Sprintf("%d-%d", time.Now().UnixNano(), os.Getpid())
 	gateKey := "llm-gateway:channel-gate:" + key
-	now := time.Now().UnixMilli()
-	acquired, err := redisChannelAcquire(ctx, r.redis, gateKey, token, r.channelConcurrency, r.channelInterval, now, r.channelGateTTL, r.channelRPM)
-	if err == nil && acquired {
-		return nil
+	// Rate-gate is a per-channel throttle (min-interval / RPM bucket), not an
+	// outage. Block until the window opens instead of failing immediately,
+	// mirroring the local (redis==nil) path's wait-on-interval semantics.
+	// Bounded so a stuck bucket cannot hang requests: give up after 3s or on
+	// context cancellation, whichever comes first.
+	deadline := time.Now().Add(3 * time.Second)
+	var lastReason error
+	for {
+		now := time.Now().UnixMilli()
+		acquired, err := redisChannelAcquire(ctx, r.redis, gateKey, token, r.channelConcurrency, r.channelInterval, now, r.channelGateTTL, r.channelRPM)
+		if err == nil && acquired {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			// Not every refusal is final. A minimum-interval or RPM refusal
+			// clears on its own within a moment, so giving up on the first
+			// one turned a 100ms wait into a hard failure. Only a cooldown
+			// is final for this channel: another key must be tried instead.
+			lastReason = err
+			if !gateRefusalIsWaitable(err) {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		// Sleep just past the per-channel interval so the next attempt lands in
+		// a fresh window; capped by remaining budget.
+		wait := r.channelInterval
+		if wait <= 0 {
+			wait = 100 * time.Millisecond
+		}
+		if rem := time.Until(deadline); wait > rem {
+			wait = rem
+		}
+		if wait > 0 {
+			time.Sleep(wait)
+		}
 	}
-	return fmt.Errorf("channel rate limit")
+	if lastReason != nil {
+		return lastReason
+	}
+	return fmt.Errorf("channel rate limit (wait_timeout)")
 }
 
 func redisChannelAcquire(ctx context.Context, client *redis.Client, key, token string, maxConcurrency int, interval time.Duration, now int64, ttl time.Duration, rpm int) (bool, error) {
@@ -280,18 +437,73 @@ if active >= tonumber(ARGV[1]) and tonumber(ARGV[2])-last > 60000 then
 	end
 	active=0
 end
-if active >= tonumber(ARGV[1]) then return 0 end
-if tonumber(ARGV[3]) > 0 and (tonumber(ARGV[2])-last) < tonumber(ARGV[3]) then return 0 end
-if tonumber(ARGV[6]) > 0 and bucket >= tonumber(ARGV[6]) then return 0 end
+-- Return a NEGATIVE reason code instead of a bare 0, so a refusal can be
+-- attributed to a specific limit. A bare 0 made "channel rate limit"
+-- unattributable: the concurrency cap, the minimum interval, the RPM bucket
+-- and the shared cooldown all produced the same opaque error, and the
+-- high-frequency sampling of the gate state showed none of them binding.
+-- Record the refusal site before returning, so the state that caused it can
+-- be read back. Without this the gate refused on a limit that no external
+-- sample could see active, and the reason stayed unattributable.
+if active >= tonumber(ARGV[1]) then
+  redis.call('HSET',KEYS[1],'last_reject','max_concurrency active='..active..' max='..ARGV[1]..' now='..ARGV[2]..' last='..last..' interval='..ARGV[3]..' rpm='..ARGV[6]..' bucket='..bucket)
+  return -1
+end
+if tonumber(ARGV[3]) > 0 and (tonumber(ARGV[2])-last) < tonumber(ARGV[3]) then
+  redis.call('HSET',KEYS[1],'last_reject','min_interval now='..ARGV[2]..' last='..last..' interval='..ARGV[3])
+  return -2
+end
+if tonumber(ARGV[6]) > 0 and bucket >= tonumber(ARGV[6]) then
+  redis.call('HSET',KEYS[1],'last_reject','rpm_bucket bucket='..bucket..' rpm='..ARGV[6])
+  return -3
+end
 local cool=tonumber(redis.call('HGET',KEYS[1],'cool_until') or '0')
-if cool > 0 and tonumber(ARGV[2]) < cool then return 0 end
+if cool > 0 and tonumber(ARGV[2]) < cool then
+  redis.call('HSET',KEYS[1],'last_reject','cooldown cool_until='..cool..' now='..ARGV[2])
+  return -4
+end
 redis.call('HINCRBY',KEYS[1],'active',1)
 redis.call('HSET',KEYS[1],'last_ms',ARGV[2],'owner:'..ARGV[4],1)
 if tonumber(ARGV[6]) > 0 then redis.call('HINCRBY',KEYS[1],'rpm:'..minute,1) end
 redis.call('EXPIRE',KEYS[1],ARGV[5])
 return 1`)
 	value, err := script.Run(ctx, client, []string{key}, maxConcurrency, now, interval.Milliseconds(), token, int(ttl.Seconds()), rpm).Int()
-	return value == 1, err
+	if err != nil {
+		return false, err
+	}
+	if value < 0 {
+		return false, fmt.Errorf("channel rate limit (%s)", rateGateReason(value))
+	}
+	return value == 1, nil
+}
+
+// gateRefusalIsWaitable reports whether a refusal clears by waiting.
+//
+//	min_interval — clears in a few hundred milliseconds
+//	rpm_bucket   — clears when the minute rolls over
+//	max_concurrency — clears when a request finishes
+//	cooldown     — does NOT clear on its own; the channel must be swapped
+func gateRefusalIsWaitable(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return !strings.Contains(msg, "(cooldown)")
+}
+
+// rateGateReason names the limit that refused the request.
+func rateGateReason(code int) string {
+	switch code {
+	case -1:
+		return "max_concurrency"
+	case -2:
+		return "min_interval"
+	case -3:
+		return "rpm_bucket"
+	case -4:
+		return "cooldown"
+	}
+	return fmt.Sprintf("unknown_%d", code)
 }
 
 func (r *Registry) releaseChannel(id string) {
@@ -361,6 +573,9 @@ func (r *Registry) ChatCompletionStreamOnModel(ctx context.Context, model string
 	var lastErr error
 	seen := map[string]bool{}
 	for attempt := 0; attempt < 8; attempt++ {
+		if ctx.Err() != nil {
+			break // caller's deadline fired: do not burn the remaining channels on it
+		}
 		channel, ok := r.PreferredChannelForModel(model)
 		if !ok || seen[channel] {
 			break
@@ -412,6 +627,9 @@ func (r *Registry) ChatCompletionOnModel(ctx context.Context, model string, req 
 	var lastErr error
 	seen := map[string]bool{}
 	for attempt := 0; attempt < 8; attempt++ {
+		if ctx.Err() != nil {
+			break // caller's deadline fired: do not burn the remaining channels on it
+		}
 		channel, ok := r.PreferredChannelForModel(model)
 		if !ok || seen[channel] {
 			break
@@ -419,6 +637,9 @@ func (r *Registry) ChatCompletionOnModel(ctx context.Context, model string, req 
 		seen[channel] = true
 		resp, err := r.ChatCompletionOnChannel(ctx, channel, req)
 		if err == nil {
+			if resp.Usage.PromptTokens == 0 && resp.Usage.CompletionTokens == 0 {
+				resp.Usage = estimateUsage(req, resp)
+			}
 			return resp, channel, nil
 		}
 		lastErr = err
@@ -430,6 +651,39 @@ func (r *Registry) ChatCompletionOnModel(ctx context.Context, model string, req 
 		lastErr = fmt.Errorf("channel rate gate: no available channel")
 	}
 	return ChatCompletionResponse{}, "", lastErr
+}
+
+// estimateUsage fills in a token count for upstreams that return no usage
+// block. It is an estimate, not a measurement: it is used so that accounting
+// and the usage field stay in the right order of magnitude, not as a basis
+// for charging. The real values are always used when the upstream provides
+// them.
+//
+// The ratios are the conservative end: Chinese text runs roughly 1.5
+// characters per token, English roughly 4, and the mixed output of this
+// deployment lands between the two.
+func estimateUsage(req ChatCompletionRequest, resp ChatCompletionResponse) CompletionUsage {
+	promptChars := 0
+	for _, m := range req.Messages {
+		promptChars += len(m.Content)
+	}
+	completionChars := 0
+	for _, c := range resp.Choices {
+		completionChars += len(c.Message.Content) + len(c.Message.ReasoningContent)
+	}
+	promptTokens := (promptChars + 1) / 2
+	completionTokens := (completionChars + 1) / 2
+	if promptTokens == 0 {
+		promptTokens = 1
+	}
+	if completionTokens == 0 {
+		completionTokens = 1
+	}
+	return CompletionUsage{
+		PromptTokens:     promptTokens,
+		CompletionTokens: completionTokens,
+		TotalTokens:      promptTokens + completionTokens,
+	}
 }
 
 func (r *Registry) ChatCompletionOnChannel(ctx context.Context, channelID string, req ChatCompletionRequest) (ChatCompletionResponse, error) {
@@ -534,6 +788,11 @@ func responseIsEmptyOrTruncated(resp ChatCompletionResponse) bool {
 		return true
 	}
 	choice := resp.Choices[0]
+	// Tool-call replies carry content=null by design: a valid response may hold
+	// only tool_calls. Treating them as empty breaks function calling entirely.
+	if len(choice.Message.ToolCalls) > 0 {
+		return false
+	}
 	// Reasoning models (e.g. SenseNova) may consume all tokens in reasoning
 	// leaving content empty. If reasoning has content, the response is valid.
 	hasReasoning := strings.TrimSpace(choice.Message.Reasoning) != "" || strings.TrimSpace(choice.Message.ReasoningContent) != ""
@@ -589,7 +848,7 @@ func (r *Registry) recordFailure(name string, latency time.Duration, err error) 
 	if isThrottleError(err) {
 		state.Status = "error"
 		// Put the channel on cooldown so other instances skip it too.
-		r.coolDowns[strings.ToLower(strings.TrimSpace(name))] = time.Now().Add(30 * time.Second)
+		r.markChannelCooldownLocked(name, channelCooldownDuration())
 		return
 	}
 	state.FailureCount++
@@ -742,6 +1001,10 @@ func (r *Registry) ChatCompletionWithFallback(ctx context.Context, chain []Fallb
 		}
 		for attempt := 1; attempt <= attempts; attempt++ {
 			started := time.Now()
+			// Each channel serves exactly its own registered model: the request
+			// body must name the candidate model or non-primary channels answer
+			// 404/model-not-found and the whole chain fails fast (2026-10-28).
+			req.Model = route.Model
 			resp, err := provider.ChatCompletion(ctx, req)
 			latency := time.Since(started)
 			if err == nil {
@@ -749,7 +1012,6 @@ func (r *Registry) ChatCompletionWithFallback(ctx context.Context, chain []Fallb
 				result.Attempts = i + 1
 				result.FinalProvider = provider.Name()
 				result.FinalModel = route.Model
-				result.UsedFallback = i > 0
 				if channelAcquired != "" {
 					r.releaseChannel(channelAcquired)
 				}
