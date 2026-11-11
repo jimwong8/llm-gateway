@@ -53,6 +53,21 @@ type Registry struct {
 	channelGateTTL     time.Duration
 	channelRPM         int
 	coolDowns          map[string]time.Time
+	budgetMu           sync.Mutex
+	budgetWindow       map[string]*channelBudget
+	budgetCalls        int
+	budgetSpan         time.Duration
+	budgetPrefixes     []string
+	budgetEnv          string
+}
+
+// channelBudget tracks one rolling window of upstream calls for a single
+// channel. SensEnova's free token plan is a rolling 5-hour quota per key, so
+// call-count throttling per channel keeps a burst from burning a whole key and
+// returning 429 for the next request on it.
+type channelBudget struct {
+	start time.Time
+	calls int
 }
 
 func NewRegistry(cfg config.Config, fallback Provider, items ...Provider) *Registry {
@@ -74,6 +89,11 @@ func NewRegistry(cfg config.Config, fallback Provider, items ...Provider) *Regis
 		channelGateTTL:     5 * time.Minute,
 		channelRPM:         max(0, cfg.ProviderChannelRPM),
 		coolDowns:          map[string]time.Time{},
+		budgetWindow:       map[string]*channelBudget{},
+		budgetCalls:        envIntDefault("GATEWAY_CHANNEL_5H_BUDGET", 0),
+		budgetSpan:         5 * time.Hour,
+		budgetPrefixes:     envListDefault("GATEWAY_CHANNEL_5H_BUDGET_PREFIXES", "sensenova-"),
+		budgetEnv:          os.Getenv("GATEWAY_CHANNEL_5H_BUDGET"),
 		localGates:         map[string]*channelGate{},
 	}
 	for _, item := range items {
@@ -295,6 +315,106 @@ func (r *Registry) markChannelCooldownLocked(name string, d time.Duration) {
 	}
 }
 
+// budgetApplies reports whether a channel falls under the rolling call budget.
+func (r *Registry) budgetApplies(id string) bool {
+	if r == nil || r.budgetCalls <= 0 || len(r.budgetPrefixes) == 0 {
+		return false
+	}
+	low := strings.ToLower(strings.TrimSpace(id))
+	for _, pre := range r.budgetPrefixes {
+		if pre != "" && strings.HasPrefix(low, pre) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Registry) budgetRedisKey(id string) string {
+	return "llm-gateway:chanbudget:" + strings.ToLower(strings.TrimSpace(id))
+}
+
+// budgetExhausted is true when the channel's rolling window is spent. The
+// counter lives in Redis so every gateway instance sees the same number: the
+// quota belongs to the upstream key, not to this process. Without Redis the
+// per-process map is used as a best-effort fallback.
+func (r *Registry) budgetExhausted(id string) bool {
+	if !r.budgetApplies(id) {
+		return false
+	}
+	key := strings.ToLower(strings.TrimSpace(id))
+	if r.redis != nil {
+		n, err := r.redis.Get(context.Background(), r.budgetRedisKey(key)).Int()
+		if err != nil {
+			return false
+		}
+		return n >= r.budgetCalls
+	}
+	r.budgetMu.Lock()
+	defer r.budgetMu.Unlock()
+	b := r.budgetWindow[key]
+	if b == nil {
+		return false
+	}
+	if time.Since(b.start) >= r.budgetSpan {
+		delete(r.budgetWindow, key)
+		return false
+	}
+	return b.calls >= r.budgetCalls
+}
+
+// recordChannelCall counts one attempt against the channel's rolling window.
+// Attempts (not successes) are counted on purpose: a rejected request still
+// consumes the key's allowance on some upstreams and always costs latency.
+func (r *Registry) recordChannelCall(id string) {
+	if !r.budgetApplies(id) {
+		return
+	}
+	key := strings.ToLower(strings.TrimSpace(id))
+	if r.redis != nil {
+		ctx := context.Background()
+		n, err := r.redis.Incr(ctx, r.budgetRedisKey(key)).Result()
+		if err == nil && n == 1 {
+			// First call in this window: start the rolling 5h clock.
+			_ = r.redis.Expire(ctx, r.budgetRedisKey(key), r.budgetSpan).Err()
+		}
+		return
+	}
+	r.budgetMu.Lock()
+	defer r.budgetMu.Unlock()
+	b := r.budgetWindow[key]
+	if b == nil || time.Since(b.start) >= r.budgetSpan {
+		b = &channelBudget{start: time.Now()}
+		r.budgetWindow[key] = b
+	}
+	b.calls++
+}
+
+func envIntDefault(name string, def int) int {
+	v := strings.TrimSpace(os.Getenv(name))
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return def
+	}
+	return n
+}
+
+func envListDefault(name, def string) []string {
+	v := strings.TrimSpace(os.Getenv(name))
+	if v == "" {
+		v = def
+	}
+	out := []string{}
+	for _, part := range strings.Split(v, ",") {
+		if s := strings.ToLower(strings.TrimSpace(part)); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 func (r *Registry) PreferredChannelForModel(model string) (string, bool) {
 	modelKey := strings.ToLower(strings.TrimSpace(model))
 	r.mu.Lock()
@@ -320,6 +440,9 @@ func (r *Registry) PreferredChannelForModel(model string) (string, bool) {
 		state := r.states[strings.ToLower(strings.TrimSpace(id))]
 		if state == nil || state.OpenedUntil.IsZero() || now.After(state.OpenedUntil) {
 			if r.isChannelCoolingDown(id) {
+				continue
+			}
+			if r.budgetExhausted(id) {
 				continue
 			}
 			r.channelNext[modelKey] = uint64((idx + 1) % len(ids))
@@ -600,9 +723,13 @@ func (r *Registry) ChatCompletionStreamOnChannel(ctx context.Context, channelID 
 	if provider == nil {
 		return nil, fmt.Errorf("channel provider not found: %s", channelID)
 	}
+	if r.budgetExhausted(channelID) {
+		return nil, fmt.Errorf("channel rate gate: 5h call budget exhausted for %s", channelID)
+	}
 	if err := r.acquireChannel(ctx, channelID); err != nil {
 		return nil, fmt.Errorf("channel rate gate: %w", err)
 	}
+	r.recordChannelCall(channelID)
 	stream, err := r.ChatCompletionStream(ctx, provider.Name(), req)
 	if err != nil {
 		r.releaseChannel(channelID)
@@ -691,10 +818,17 @@ func (r *Registry) ChatCompletionOnChannel(ctx context.Context, channelID string
 	if provider == nil {
 		return ChatCompletionResponse{}, fmt.Errorf("channel provider not found: %s", channelID)
 	}
+	// A router-preselected channel bypasses PreferredChannelForModel, so the
+	// rolling 5h call budget has to be enforced here too. The error text keeps
+	// the "channel rate gate" prefix so callers fail over to another channel.
+	if r.budgetExhausted(channelID) {
+		return ChatCompletionResponse{}, fmt.Errorf("channel rate gate: 5h call budget exhausted for %s", channelID)
+	}
 	if err := r.acquireChannel(ctx, channelID); err != nil {
 		return ChatCompletionResponse{}, fmt.Errorf("channel rate gate: %w", err)
 	}
 	defer r.releaseChannel(channelID)
+	r.recordChannelCall(channelID)
 	return r.chatCompletionProvider(ctx, provider, req)
 }
 
