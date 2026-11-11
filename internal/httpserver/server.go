@@ -2134,13 +2134,15 @@ var mod1UpstreamOverrides = map[string]string{
 // reasoning_effort=none (they require low/high/max). Auto-learn must not
 // add these to the auto-off list, otherwise every subsequent request 400s.
 var reasoningNoneIncompatible = map[string]bool{
-	"glm-5.2":           true,
-	"glm-5.3":           true,
-	"glm-5.3-flash":     true,
-	"deepseek-v4-flash": true,
-	"deepseek-flash":    true,
-	"mimo-v2.5":         true,
-	"MiniMax-M3":        true,
+	"glm-5.2":                 true,
+	"glm-5.3":                 true,
+	"glm-5.3-flash":           true,
+	"deepseek-v4-flash":       true,
+	"deepseek-flash":          true,
+	"beam-free":               true,
+	"iceman-contributor-free": true,
+	"mimo-v2.5":               true,
+	"MiniMax-M3":              true,
 }
 
 func (s *Server) recordReasoningModel(model string) bool {
@@ -2565,6 +2567,13 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	decision := s.router.Decide(req)
+	// AUTO 的 req.Model 是 "AUTO"，上游模型要等 Decide 之后才知道；
+	// 这里按 decision.Model 再做一次 none->low，避免 beam 系 400。
+	if eff := strings.ToLower(strings.TrimSpace(req.ReasoningEffort)); (eff == "" || eff == "none") &&
+		reasoningNoneIncompatible[strings.ToLower(decision.Model)] {
+		req.ReasoningEffort = "low"
+		slog.Info("reasoning coerced to low after routing", "model", decision.Model, "was", eff)
+	}
 	if decision.RouteMode == "context_limit" {
 		w.Header().Set("X-Route-Mode", decision.RouteMode)
 		w.Header().Set("X-Route-Reason", decision.Reason)
@@ -2832,7 +2841,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// Reasoning auto-learn: when an upstream returns empty content with a
 	// non-empty reasoning_content (or reasoning_tokens > 0), append the model
 	// to REASONING_AUTO_OFF_MODELS so future requests get reasoning_effort=none.
-	// This handles upstream providers (chatgptpay, x5m5x) that ignore the
+	// This handles upstream providers (x5m5x) that ignore the
 	// reasoning_effort field itself but always emit reasoning_content.
 	if !s.cfg.ReasoningStripContent && len(resp.Choices) > 0 {
 		c := resp.Choices[0].Message
