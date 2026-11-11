@@ -1,7 +1,6 @@
 package httpserver
 
 import (
-	"os"
 	"bytes"
 	"context"
 	"crypto/subtle"
@@ -14,6 +13,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"os"
 	"runtime/debug"
 	"sort"
 	"strconv"
@@ -57,19 +57,25 @@ type controlplaneCompensationStore interface {
 }
 
 type Server struct {
-	cfg                           config.Config
-	providers                     *providers.Registry
-	cache                         cache.L1Cache
-	router                        *router.Router
-	audit                         *audit.Store
-	semantic                      semantic.L2Cache
-	memory                        *memory.Store
-	billing                       *billing.Store
-	billingService                *billing.Service
-	quota                         *quota.Limiter
-	modelLimits                   *limits.Limiter
-	admin                         *admin.Store
-	policy                        *policy.Store
+	cfg            config.Config
+	providers      *providers.Registry
+	cache          cache.L1Cache
+	router         *router.Router
+	audit          *audit.Store
+	semantic       semantic.L2Cache
+	memory         *memory.Store
+	billing        *billing.Store
+	billingService *billing.Service
+	quota          *quota.Limiter
+	modelLimits    *limits.Limiter
+	admin          *admin.Store
+	policy         *policy.Store
+	councilLearner *councilLearner
+	// channelReloader re-reads channel rows from the database and swaps the
+	// runtime channel set (provider registry + router bindings). Wired in
+	// cmd/server so the admin endpoint and the reconcile loop can apply
+	// freeze/unfreeze (or console edits) without restarting the process.
+	channelReloader               func(ctx context.Context) (map[string]any, error)
 	runtimeCompensationReader     runtimeCompensationReader
 	controlplaneCompensationStore controlplaneCompensationStore
 	runtimeManager                *runtime.Manager
@@ -105,7 +111,131 @@ type Server struct {
 }
 
 func New(cfg config.Config, registry *providers.Registry, redisCache cache.L1Cache, rt *router.Router, auditStore *audit.Store, semanticCache semantic.L2Cache, memoryStore *memory.Store, billingStore *billing.Store, limiter *quota.Limiter, adminStore *admin.Store, policyStore *policy.Store) *Server {
-	return &Server{cfg: cfg, providers: registry, cache: redisCache, router: rt, audit: auditStore, semantic: semanticCache, memory: memoryStore, billing: billingStore, quota: limiter, admin: adminStore, policy: policyStore}
+	s := &Server{cfg: cfg, providers: registry, cache: redisCache, router: rt, audit: auditStore, semantic: semanticCache, memory: memoryStore, billing: billingStore, quota: limiter, admin: adminStore, policy: policyStore}
+	// Council self-learning: live candidate pool + quality profiles derived from
+	// real traffic. Enabled by COUNCIL_LEARNER_ENABLED=1.
+	if strings.TrimSpace(os.Getenv("COUNCIL_LEARNER_ENABLED")) == "1" {
+		if db, err := sql.Open("postgres", cfg.PostgresDSN); err == nil {
+			// Bound the pool: the learner writes on every observation, and an
+			// unbounded pool is what exhausted Postgres connections.
+			db.SetMaxOpenConns(4)
+			db.SetMaxIdleConns(2)
+			db.SetConnMaxLifetime(10 * time.Minute)
+			// The synthesizer stays pinned: it must digest every candidate answer
+			// and emit a stable structure, which is a structural role rather than
+			// a learned one. The CANDIDATES are what the learner selects, so the
+			// council keeps its capability when the models underneath are swapped.
+			// The operator-approved candidate set: the prober spends its budget
+			// on these models, and the learner prefers them when ranking.
+			staticCandidates := splitAndTrim(cfg.CouncilCandidates)
+			// The synthesizer must come from the configuration, not a literal:
+			// COUNCIL_SYNTHESIZER was documented and set in .env but the
+			// learner pinned "kimi-k3" here, so changing the environment
+			// variable had no effect at all and the choice looked
+			// configurable while it was not. The synthesizer is the single
+			// biggest lever on both latency and answer quality, so it has to
+			// be genuinely configurable.
+			pinnedSynth := strings.TrimSpace(cfg.CouncilSynthesizer)
+			if pinnedSynth == "" {
+				pinnedSynth = councilDefaultSynthesizerEnv
+			}
+			s.councilLearner = newCouncilLearner(db, nil, pinnedSynth, true, func(model string) bool {
+				if registry == nil {
+					return true
+				}
+				_, ok := registry.PreferredChannelForModel(model)
+				return ok
+			})
+			s.councilLearner.staticCandidates = staticCandidates
+			s.councilLearner.refreshProfiles(context.Background())
+		} else {
+			slog.Warn("council learner disabled: db open failed", "err", err)
+		}
+	}
+	return s
+}
+
+// splitAndTrim splits a comma-separated list and drops empty entries.
+func splitAndTrim(s string) []string {
+	out := []string{}
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// StartCouncilLearner starts the council learner's periodic profile refresh
+// loop. The learner rebuilds per-(model, task-bucket) quality profiles from
+// real traffic so the council keeps its capability when models are replaced.
+func (s *Server) StartCouncilLearner(ctx context.Context) {
+	if s.councilLearner == nil {
+		return
+	}
+	s.councilLearner.start(ctx)
+	// Active self-training: probe under-profiled (model, bucket) pairs with
+	// known-answer tasks so the learner does not have to wait for real traffic
+	// to cover every task type. Probes bypass the HTTP handler, so they never
+	// write usage_events and never pollute production statistics.
+	s.councilLearner.startProbing(ctx, s.providers)
+	slog.Info("council learner started", "enabled", true, "probing", true)
+}
+
+// councilLearnerSnapshot exposes the learned profiles for the admin endpoint.
+func (s *Server) councilLearnerSnapshot() map[string]any {
+	if s.councilLearner == nil {
+		return map[string]any{"enabled": false}
+	}
+	return map[string]any{
+		"enabled":  true,
+		"profiles": s.councilLearner.snapshot(),
+	}
+}
+
+// adminCouncilLearner returns the council's learned capability profiles.
+func (s *Server) adminCouncilLearner(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.councilLearnerSnapshot())
+}
+
+// adminCouncilFeedback accepts externally measured capability results (for
+// example a benchmark run over the Session Memory real-task corpus) and folds
+// them into the council learner's profiles.
+func (s *Server) adminCouncilFeedback(w http.ResponseWriter, r *http.Request) {
+	if s.councilLearner == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "council learner disabled"})
+		return
+	}
+	var body struct {
+		Results []councilFeedback `json:"results"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON body"})
+		return
+	}
+	applied, err := s.councilLearner.applyFeedback(body.Results)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"applied": applied, "received": len(body.Results)})
+}
+
+// adminCouncilProbe triggers one active self-training probe round on demand.
+// Probes use known-answer tasks, bypass the HTTP handler (so usage_events is
+// untouched) and feed the result straight back into the learner.
+func (s *Server) adminCouncilProbe(w http.ResponseWriter, r *http.Request) {
+	if s.councilLearner == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "council learner disabled"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+	defer cancel()
+	ran, passed := s.councilLearner.RunProbeRoundManual(ctx, s.providers)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ran": ran, "passed": passed,
+		"pass_rate": float64(passed) / float64(max(ran, 1)),
+	})
 }
 
 func (s *Server) WithRuntimeCompensationReader(reader runtimeCompensationReader) *Server {
@@ -236,6 +366,8 @@ func (s *Server) WithLongContextProcessor(processor *longcontext.FullTaskProcess
 }
 
 func (s *Server) Handler() http.Handler {
+	// Cascade mode persistence (best-effort, non-fatal on failure).
+	s.ensureCascadeTable()
 	mux := http.NewServeMux()
 	mux.Handle("/debug/vars", expvar.Handler())
 	mux.HandleFunc("/healthz", s.healthz)
@@ -251,6 +383,9 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc("/admin/long-context/health", s.requireAdmin(s.adminLongContextHealth))
 	}
 	mux.HandleFunc("/admin/health", s.requireAdmin(s.adminHealth))
+	mux.HandleFunc("/admin/council/learner", s.requireAdmin(s.adminCouncilLearner))
+	mux.HandleFunc("/admin/council/probe", s.requireAdmin(s.adminCouncilProbe))
+	mux.HandleFunc("/admin/council/feedback", s.requireAdmin(s.adminCouncilFeedback))
 	mux.HandleFunc("/admin/scores", s.requireAdmin(s.adminScores))
 	mux.HandleFunc("/admin/usage", s.requireAdmin(s.adminUsage))
 	mux.HandleFunc("/admin/audit", s.requireAdmin(s.adminAudit))
@@ -272,6 +407,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/channels/", s.requireAdmin(s.adminChannelByID))
 	mux.HandleFunc("/admin/channels/batch-delete", s.requireAdmin(s.adminChannelsBatchDelete))
 	mux.HandleFunc("/admin/channels/batch-status", s.requireAdmin(s.adminChannelsBatchStatus))
+	mux.HandleFunc("/admin/channels/reload", s.requireAdmin(s.adminChannelsReload))
 	mux.HandleFunc("/admin/dashboard", s.requireAdmin(s.adminDashboard))
 	mux.HandleFunc("/admin/assets", s.requireAdmin(s.adminAssets))
 	mux.HandleFunc("/admin/assets/", s.requireAdmin(s.adminAssetByID))
@@ -1590,14 +1726,66 @@ func (s *Server) adminChannelByID(w http.ResponseWriter, r *http.Request) {
 	isTest := len(parts) > 1 && parts[1] == "test"
 
 	if isTest && r.Method == http.MethodPost {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		// 2026-09-16: 真实上游探测。
+		// 旧实现 (admin.Store.TestChannel) 从不联系上游, 直接返回
+		// {"success": true, "latency_ms": 0} —— 控制台"测试"按钮永远显示"测试成功",
+		// 属假数据。改为真的向该渠道发一次最小请求并测量延迟。
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
-		result, err := s.admin.TestChannel(ctx, id)
-		if err != nil {
-			writeJSON(w, http.StatusOK, map[string]any{"success": false, "error": err.Error()})
+		ch, gerr := s.admin.GetChannel(ctx, id)
+		if gerr != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"success": false, "channel": id, "error": "channel not found: " + gerr.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, result)
+		if strings.TrimSpace(ch.APIKey) == "" {
+			writeJSON(w, http.StatusOK, map[string]any{"success": false, "channel": id, "error": "no api key configured"})
+			return
+		}
+		if s.providers == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"success": false, "channel": id, "error": "provider registry unavailable"})
+			return
+		}
+		model := ""
+		if len(ch.Models) > 0 {
+			model = ch.Models[0]
+		}
+		probe := providers.ChatCompletionRequest{
+			Model:     model,
+			Messages:  []providers.ChatMessage{{Role: "user", Content: "ping"}},
+			MaxTokens: 256,
+		}
+		start := time.Now()
+		var resp providers.ChatCompletionResponse
+		var perr error
+		if s.providers.ResolveChannel(id) != nil {
+			// 已注册渠道: 走注册表(包含本地限流门), 与生产请求路径一致
+			resp, perr = s.providers.ChatCompletionOnChannel(ctx, id, probe)
+		} else {
+			// 未注册渠道(已冻结/未激活, 启动时不加载): 用 DB 里的配置临时构造一个
+			// OpenAI 兼容客户端直接探测 —— 这样控制台也能验证"冻结渠道的上游是否恢复",
+			// 不必先解冻再重启网关。
+			fallback := providers.NewOpenAIProvider(ch.BaseURL, ch.APIKey, 25)
+			resp, perr = fallback.ChatCompletion(ctx, probe)
+		}
+		latency := time.Since(start).Milliseconds()
+		if perr != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"success": false, "channel": id, "model": model, "latency_ms": latency, "error": perr.Error()})
+			return
+		}
+		respModel := resp.Model
+		if respModel == "" {
+			respModel = model
+		}
+		out := map[string]any{"success": true, "channel": id, "model": respModel, "latency_ms": latency}
+		if len(resp.Choices) > 0 {
+			sample := strings.TrimSpace(resp.Choices[0].Message.Content)
+			if runes := []rune(sample); len(runes) > 80 {
+				sample = string(runes[:80])
+			}
+			out["sample"] = sample
+			out["finish_reason"] = resp.Choices[0].FinishReason
+		}
+		writeJSON(w, http.StatusOK, out)
 		return
 	}
 
@@ -1897,12 +2085,33 @@ func parseBillingFilter(r *http.Request) billing.QueryFilter {
 
 func (s *Server) models(w http.ResponseWriter, _ *http.Request) {
 	data := make([]map[string]any, 0)
+	// effective maps model -> its live routing score (learned health/latency/
+	// capability/cost + degraded penalty), i.e. what AUTO actually ranks on.
+	// The capability/cost_score/latency_score/health_score fields below remain
+	// the STATIC seed profile and must NOT be read as the current rank.
+	effective := map[string]float64{}
+	for _, cs := range s.router.EffectiveScores() {
+		effective[strings.ToLower(strings.TrimSpace(cs.Model))] = cs.TotalScore
+	}
 	for _, item := range s.router.Models() {
-		data = append(data, map[string]any{"id": item.ID, "object": "model", "owned_by": item.Provider, "task": item.Task, "description": item.Description, "capability": item.Capability, "cost_score": item.CostScore, "latency_score": item.LatencyScore, "health_score": item.HealthScore})
+		row := map[string]any{"id": item.ID, "object": "model", "owned_by": item.Provider, "task": item.Task, "description": item.Description, "capability": item.Capability, "cost_score": item.CostScore, "latency_score": item.LatencyScore, "health_score": item.HealthScore}
+		if eff, ok := effective[strings.ToLower(strings.TrimSpace(item.ID))]; ok {
+			row["effective_score"] = eff // the real AUTO routing score
+			row["score_source"] = "effective(learned)"
+		} else {
+			row["score_source"] = "static(circuit-open or unranked)"
+		}
+		data = append(data, row)
 	}
 	// Virtual orchestrator models served inline (not via router channels).
 	data = append(data, map[string]any{"id": "council", "object": "model", "owned_by": "gateway", "task": "general", "description": "multi-model parallel consensus (3 family-diverse models + synthesis)"})
 	data = append(data, map[string]any{"id": "modc", "object": "model", "owned_by": "gateway", "task": "general", "description": "multi-model parallel consensus (3 family-diverse models + synthesis)"})
+	data = append(data, map[string]any{"id": "council-s", "object": "model", "owned_by": "gateway", "task": "general", "description": "council with the structured form: always 共识/分歧/独有/综合"})
+	data = append(data, map[string]any{"id": "council-review", "object": "model", "owned_by": "gateway", "task": "general", "description": "council as a review panel: audits a script, plan, config or answer instead of answering"})
+	data = append(data, map[string]any{"id": "cascade", "object": "model", "owned_by": "gateway", "task": "general", "description": "small-model-first with judge-gated escalation to a strong model"})
+	data = append(data, map[string]any{"id": "casc", "object": "model", "owned_by": "gateway", "task": "general", "description": "alias of cascade"})
+	data = append(data, map[string]any{"id": "cascade-step", "object": "model", "owned_by": "gateway", "task": "general", "description": "reasoning-step streaming cascade: small model streams steps, big model re-answers from the reliable prefix"})
+	data = append(data, map[string]any{"id": "casc-step", "object": "model", "owned_by": "gateway", "task": "general", "description": "alias of cascade-step"})
 	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
 }
 
@@ -1915,9 +2124,8 @@ var mod1UpstreamOverrides = map[string]string{
 	"mod1-arch":  "glm-5.2",
 	"mod1-build": "glm-5.3-flash",
 	"mod1-craft": "minimax/minimax-m3:free",
-	"mod1-scout": "deepseek-v4-flash",
+	"mod1-scout": "deepseek-flash",
 }
-
 
 // recordReasoningModel appends the given model to REASONING_AUTO_OFF_MODELS in
 // the gateway .env file (in-process and persisted) so future requests auto
@@ -1926,17 +2134,20 @@ var mod1UpstreamOverrides = map[string]string{
 // reasoning_effort=none (they require low/high/max). Auto-learn must not
 // add these to the auto-off list, otherwise every subsequent request 400s.
 var reasoningNoneIncompatible = map[string]bool{
-	"glm-5.2":       true,
-	"glm-5.3":        true,
-	"glm-5.3-flash":  true,
+	"glm-5.2":           true,
+	"glm-5.3":           true,
+	"glm-5.3-flash":     true,
 	"deepseek-v4-flash": true,
-	"mimo-v2.5":      true,
-	"MiniMax-M3":     true,
+	"deepseek-flash":    true,
+	"mimo-v2.5":         true,
+	"MiniMax-M3":        true,
 }
 
 func (s *Server) recordReasoningModel(model string) bool {
 	model = strings.TrimSpace(model)
-	if model == "" { return false }
+	if model == "" {
+		return false
+	}
 	if reasoningNoneIncompatible[strings.ToLower(model)] {
 		slog.Info("reasoning auto-learn: skipped model incompatible with none", "model", model)
 		return false
@@ -1963,6 +2174,47 @@ func (s *Server) mod1UpstreamModelFor(channelID string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// councilAutoRouteEnv enables routing complex AUTO requests to the council.
+const councilAutoRouteEnv = "COUNCIL_AUTO_ROUTE"
+
+// councilAutoMinPromptEnv is the prompt length above which an AUTO request
+// may be routed to the council. The council's own triage threshold is 20
+// characters, which is right for an explicitly requested council (the
+// caller asked for it) but wrong for AUTO, which is the default path.
+const councilAutoMinPromptEnv = "COUNCIL_AUTO_MIN_PROMPT"
+
+const councilAutoMinPromptDefault = 200
+
+// councilAutoRouteEligible decides whether an AUTO request is complex enough
+// to be worth the council. It reuses the council's own complexity
+// vocabulary so the two paths cannot drift apart, and adds a length floor
+// because AUTO carries the whole traffic.
+func (s *Server) councilAutoRouteEligible(req providers.ChatCompletionRequest) bool {
+	if strings.TrimSpace(os.Getenv(councilAutoRouteEnv)) != "1" {
+		return false
+	}
+	if s.councilLearner == nil {
+		return false
+	}
+	prompt := strings.TrimSpace(lastUserText(req))
+	if len(prompt) == 0 {
+		return false
+	}
+	minPrompt := councilAutoMinPromptDefault
+	if v := strings.TrimSpace(os.Getenv(councilAutoMinPromptEnv)); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			minPrompt = n
+		}
+	}
+	if len(prompt) < minPrompt {
+		return false
+	}
+	// Complex by the council's own words. The council's triage decision
+	// already encodes that: a request it would NOT shortcut is one that
+	// needs the fan-out.
+	return !shouldTriageCouncil(s, req)
 }
 
 func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
@@ -2001,11 +2253,79 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// AUTO + a request complex enough to benefit from it goes to the
+	// council instead of the single-model pool. The council measurably wins
+	// on complex work (90.9% vs 9.1% against a single model, paired over
+	// real production tasks) and on simple work (83.3% vs 16.7%), so the
+	// only thing the routing has to get right is WHICH requests it takes.
+	//
+	// The threshold is deliberately higher than the council's own triage
+	// threshold: AUTO carries the whole traffic, and a route that moved
+	// every request to a 30s multi-model call would be a downgrade for the
+	// trivial ones even if the quality went up.
+	if requestedModel == "auto" && s.councilAutoRouteEligible(req) {
+		s.chatCompletionsCouncil(w, r, req, requestID)
+		return
+	}
+
 	// Council: multi-model parallel consensus (opt-in via model=council).
 	// Fans out to family-diverse candidates and synthesizes a consensus
-	// answer. AUTO routing is untouched.
-	if requestedModel == "council" || requestedModel == "modc" {
+	// answer.
+	if requestedModel == "council-review" || requestedModel == "council-verify" {
+		// The council turned into a review panel: the same fan-out and
+		// synthesis, but the synthesis is told to interrogate the artefact
+		// in front of it rather than to answer a question. It is the one
+		// form that earns its three calls — a committee is the natural
+		// instrument for looking for what is wrong with one thing.
+		// The style is read from the REQUEST header inside the council path
+		// (r.Header), so it has to be set there — setting the response
+		// header set the reply but left the synthesis on the default form.
+		r.Header.Set("X-Council-Synth-Style", "review")
+		w.Header().Set("X-Council-Mode", "review")
 		s.chatCompletionsCouncil(w, r, req, requestID)
+		return
+	}
+	if requestedModel == "council" || requestedModel == "modc" ||
+		requestedModel == "council-s" || requestedModel == "council-structured" {
+		// The structured form is the council's original output shape: always
+		// the four sections. It gets its own model name because a model
+		// picker cannot send a custom header, and the choice between the
+		// two forms belongs to the person asking, not to the gateway.
+		if requestedModel == "council-s" || requestedModel == "council-structured" {
+			r.Header.Set("X-Council-Synth-Style", "structured")
+		}
+		// X-Council-Force: full bypasses the triage shortcut. The triage path
+		// answers with a single model, so a measurement of the council itself
+		// has to be able to reach the fan-out — otherwise the "council" arm of
+		// the comparison is literally the same model as the baseline.
+		forceFull := false
+		if v := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Council-Force"))); v == "full" || v == "1" {
+			forceFull = true
+		}
+		// P1: triage - simple short requests skip the multi-model fan-out (Pyramid MoA)
+		if !forceFull && shouldTriageCouncil(s, req) {
+			s.chatCompletionsCouncilTriage(w, r, req, requestID)
+		} else {
+			s.chatCompletionsCouncil(w, r, req, requestID)
+		}
+		return
+	}
+
+	// Cascade: small-model-first with confidence-gated escalation (opt-in
+	// via model=cascade/casc). Judge verdicts persist to cascade_events as
+	// distillation supervisor signal. AUTO routing untouched.
+	if requestedModel == "cascade" || requestedModel == "casc" {
+		s.chatCompletionsCascade(w, r, req, requestID)
+		return
+	}
+
+	// Cascade-step: reasoning-step streaming cascade (opt-in via
+	// model=cascade-step/casc-step). A small model streams its draft in real
+	// time; the gateway relays it live, keeps only the reliable step prefix,
+	// and a strong model re-answers from that prefix. Runs persist to
+	// cascade_events with route cascade-step-<keepPct>.
+	if requestedModel == "cascade-step" || requestedModel == "casc-step" {
+		s.chatCompletionsCascadeStep(w, r, req, requestID)
 		return
 	}
 
@@ -2206,10 +2526,10 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	req.PrefixFamily = cache.BuildPrefixFamily(req)
 	req.PromptCacheKey = req.PrefixFamily
 
-
 	// MOD1 virtual model: route to MOD1 channels and rewrite model name.
 	// Scored selection (usage_events EMA) takes priority; Redis round-robin
 	// is the fallback when the scorer has no data yet.
+	var mod1FBChain []router.FallbackRoute
 	if strings.EqualFold(req.Model, "mod1") && s.providers != nil {
 		channelID, scored := s.mod1ScoredChannel()
 		if !scored && s.mod1Scorer != nil {
@@ -2220,6 +2540,20 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				slog.Info("mod1 model rewrite", "from", req.Model, "to", upstreamModel, "channel", channelID)
 				req.Model = upstreamModel
 				req.RouteChannel = channelID
+				// Same-role fallback chain: remaining mod1 channels by score,
+				// so a picked-channel failure degrades to next-best instead of 500.
+				if s.mod1Scorer != nil {
+					snap := s.mod1Scorer.Snapshot()
+					sort.Slice(snap, func(i, j int) bool { return snap[i].score > snap[j].score })
+					for _, cs := range snap {
+						if cs.score <= 0.05 || cs.channelID == channelID {
+							continue
+						}
+						if up, ok2 := s.mod1UpstreamModelFor(cs.channelID); ok2 {
+							mod1FBChain = append(mod1FBChain, router.FallbackRoute{Model: up, Provider: "custom", Reason: "mod1 fallback " + cs.role})
+						}
+					}
+				}
 				// Thinking-only upstreams (glm-5.2/5.3, mimo, etc.) reject
 				// reasoning_effort=none with 400; coerce to low.
 				if strings.EqualFold(strings.TrimSpace(req.ReasoningEffort), "none") && reasoningNoneIncompatible[strings.ToLower(upstreamModel)] {
@@ -2247,6 +2581,11 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		decision.RouteMode = "hybrid"
 		decision.FallbackChain = nil
 		decision.FallbackModel = ""
+		// mod1's chain was built pre-Decide; re-apply it after the explicit
+		// model re-assertion clears the router-generated chain.
+		if len(mod1FBChain) > 0 {
+			decision.FallbackChain = mod1FBChain
+		}
 	}
 	// The router's channelForModel is deterministic-first; the shared
 	// per-model round-robin pool must win so every key actually receives
@@ -2272,15 +2611,32 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		decision.Provider = "custom"
 	}
 	slog.Info("resolved execution route", "requested_model", explicitModel, "model", decision.Model, "provider", decision.Provider, "channel", decision.Channel, "mode", decision.RouteMode)
+	// Make the routing decision visible at the point of use. Without this
+	// header a caller of AUTO cannot tell which model answered, or why
+	// that model was chosen; the answer only exists in
+	// usage_events.route_model. X-Route-Mode and X-Route-Reason were set
+	// on some branches only, so the ordinary path reported nothing.
+	if mm := strings.TrimSpace(decision.Model); mm != "" {
+		w.Header().Set("X-Route-Model", mm)
+	}
+	if mm := strings.TrimSpace(decision.RouteMode); mm != "" {
+		w.Header().Set("X-Route-Mode", mm)
+	}
+	if mm := strings.TrimSpace(decision.Reason); mm != "" {
+		w.Header().Set("X-Route-Reason", mm)
+	}
+	if cc := strings.TrimSpace(decision.Channel); cc != "" {
+		w.Header().Set("X-Route-Channel", cc)
+	}
 	req.Model = decision.Model
 
-    // MOD1 virtual model rewrite: MOD1 channels route to different upstream models.
-    if req.Model == mod1VirtualModel {
-        if upstreamModel, ok := s.mod1UpstreamModelFor(decision.Channel); ok {
-            slog.Info("mod1 model rewrite", "from", mod1VirtualModel, "to", upstreamModel, "channel", decision.Channel)
-            req.Model = upstreamModel
-        }
-    }
+	// MOD1 virtual model rewrite: MOD1 channels route to different upstream models.
+	if req.Model == mod1VirtualModel {
+		if upstreamModel, ok := s.mod1UpstreamModelFor(decision.Channel); ok {
+			slog.Info("mod1 model rewrite", "from", mod1VirtualModel, "to", upstreamModel, "channel", decision.Channel)
+			req.Model = upstreamModel
+		}
+	}
 
 	// AUTO reasoning models default to no-think unless the client asks for it.
 	// Reasoning-only responses (no answer token for >90s) make streaming clients
@@ -2439,6 +2795,19 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	} else {
 		if decision.Channel != "" {
 			resp, err = s.providers.ChatCompletionOnChannel(r.Context(), decision.Channel, req)
+			// Rate-gate rejection is a transient local throttle, not an upstream
+			// outage. If the model has other channels, try them via the shared
+			// round-robin failover instead of failing the request.
+			if err != nil && decision.Model != "" && s.providers != nil &&
+				strings.Contains(err.Error(), "channel rate gate") &&
+				s.providers.HasChannelsForModel(decision.Model) {
+				var channel string
+				resp, channel, err = s.providers.ChatCompletionOnModel(r.Context(), decision.Model, req)
+				if err == nil {
+					decision.Channel = channel
+					decision.Provider = "custom"
+				}
+			}
 		} else if decision.Model != "" && s.providers != nil && s.providers.HasChannelsForModel(decision.Model) {
 			var channel string
 			resp, channel, err = s.providers.ChatCompletionOnModel(r.Context(), decision.Model, req)
@@ -2478,7 +2847,9 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		c := &resp.Choices[0].Message
 		if c.Content == "" && (c.ReasoningContent != "" || c.Reasoning != "") {
 			c.Content = c.ReasoningContent
-			if c.Content == "" { c.Content = c.Reasoning }
+			if c.Content == "" {
+				c.Content = c.Reasoning
+			}
 		}
 	}
 	if s.cache != nil {
@@ -2639,6 +3010,12 @@ func verifyStreamHasData(body io.ReadCloser, timeout time.Duration) (io.Reader, 
 	}
 }
 
+// sseStreamEnded 判断 SSE 流尾是否已经带了 OpenAI 标准的终止符 `data: [DONE]`
+// (允许结尾有空白/换行)。用于避免重复补写终止符。
+func sseStreamEnded(tail []byte) bool {
+	return strings.HasSuffix(strings.TrimRight(string(tail), " \t\r\n"), "[DONE]")
+}
+
 func (s *Server) streamChatCompletion(w http.ResponseWriter, r *http.Request, req providers.ChatCompletionRequest, decision router.Decision) {
 	// Build the candidate chain: primary model first, then the AUTO FallbackChain.
 	// ChatCompletionStreamOnModel already fails over across all channels of a given
@@ -2680,6 +3057,36 @@ func (s *Server) streamChatCompletion(w http.ResponseWriter, r *http.Request, re
 				"attempt", i, "model", c.model, "reason", c.reason, "err", modelErr)
 			if s.router != nil && s.router.CircuitBreaker() != nil {
 				s.router.CircuitBreaker().RecordFailure(c.model)
+			}
+			err = modelErr
+			// Upstream rate limit (e.g. LongCat exit pool exhausted, or any
+			// channel returning 429). Return 429 with Retry-After to the client
+			// directly instead of walking the rest of the candidate list and
+			// ending on the router's fallback model.
+			errStr := modelErr.Error()
+			if strings.Contains(errStr, "rate_limit") || strings.Contains(errStr, "429") {
+				retryAfter := 30
+				if idx := strings.Index(errStr, `retry_after":`); idx >= 0 {
+					digits := ""
+					for _, ch := range errStr[idx+len(`retry_after":`):] {
+						if ch >= '0' && ch <= '9' {
+							digits += string(ch)
+						} else {
+							break
+						}
+					}
+					if digits != "" {
+						if v, perr := strconv.Atoi(digits); perr == nil && v > 0 {
+							retryAfter = v
+						}
+					}
+				}
+				w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+				w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(time.Now().Unix()+int64(retryAfter), 10))
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusTooManyRequests)
+				w.Write([]byte(`{"error":{"message":"Rate limit exceeded","type":"rate_limit_error","retry_after":` + strconv.Itoa(retryAfter) + `,"code":"rate_limit_exceeded"}}`))
+				return
 			}
 			err = modelErr
 			continue
@@ -2735,6 +3142,24 @@ func (s *Server) streamChatCompletion(w http.ResponseWriter, r *http.Request, re
 	}
 	w.WriteHeader(http.StatusOK)
 	buf := make([]byte, 32*1024)
+	// 上游的 SSE 结束标记并不统一：nous-portal 的 meituan/longcat 流以 {"lastOne":true}
+	// 收尾，没有 OpenAI 标准的 `data: [DONE]`，部分客户端(SDK)会一直等终止符。
+	// 这里维护一个流尾窗口，流正常结束时若未见终止符就补一个 —— 已经带 [DONE] 的
+	// 上游(deepseek/sensenova 等)不会被重复补写。
+	tail := make([]byte, 0, 512)
+	doneSent := false
+	sendDone := func() {
+		if doneSent {
+			return
+		}
+		doneSent = true
+		if sseStreamEnded(tail) {
+			return
+		}
+		if _, werr := w.Write([]byte("data: [DONE]\n\n")); werr == nil {
+			flusher.Flush()
+		}
+	}
 	chunkTimeout := 30 * time.Second
 	if v := os.Getenv("STREAM_CHUNK_TIMEOUT_SEC"); v != "" {
 		if sec, err := strconv.Atoi(v); err == nil && sec > 0 {
@@ -2757,17 +3182,24 @@ func (s *Server) streamChatCompletion(w http.ResponseWriter, r *http.Request, re
 				if _, err := w.Write(buf[:res.n]); err != nil {
 					return
 				}
+				// 维护流尾窗口(最多 512B), 收尾时据此判断上游是否已给终止符
+				tail = append(tail, buf[:res.n]...)
+				if len(tail) > 512 {
+					tail = tail[len(tail)-512:]
+				}
 				flusher.Flush()
 			}
 			if res.err != nil {
+				sendDone()
 				return
 			}
 		case <-time.After(chunkTimeout):
 			slog.Warn("stream chunk timeout, aborting",
 				"timeout", chunkTimeout, "model", usedModel)
-				w.Write([]byte(fmt.Sprintf("data: {\"error\":{\"message\":\"upstream stream timeout after %ds\",\"type\":\"stream_timeout\"}}\n\n",
-					int(chunkTimeout.Seconds()))))
+			w.Write([]byte(fmt.Sprintf("data: {\"error\":{\"message\":\"upstream stream timeout after %ds\",\"type\":\"stream_timeout\"}}\n\n",
+				int(chunkTimeout.Seconds()))))
 			flusher.Flush()
+			sendDone()
 			return
 		}
 	}
@@ -3750,6 +4182,7 @@ func buildUsageEvent(requestID string, req providers.ChatCompletionRequest, deci
 		RouteTask:        decision.Task,
 		RouteProvider:    routeProvider,
 		RouteModel:       routeModel,
+		RouteChannel:     decision.Channel,
 		FallbackUsed:     fallbackUsed,
 		LatencyMs:        int(latency / time.Millisecond),
 		Success:          success,

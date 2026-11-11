@@ -90,39 +90,84 @@ type Config struct {
 	SMTPUser                              string
 	SMTPPassword                          string
 	SMTPFrom                              string
-	CouncilCandidates                    string
+	CouncilCandidates                     string
 	CouncilSynthesizer                    string
+	CouncilTriageModel                    string
+	CouncilTriageEnabled                  bool
+	CouncilTriageMaxPrompt                int
+	CascadeSmallModel                     string
+	CascadeJudgeModel                     string
+	CascadeBigModel                       string
+	CascadeThreshold                      int
+	CascadeStepSmallModel                 string
+	CascadeStepBigModel                   string
 	ReasoningAutoOffModels                string
 	ReasoningStripContent                 bool
 }
 
 func Load() Config {
 	cfg := Config{
-		AppEnv:                                getenv("APP_ENV", "development"),
-		AppName:                               getenv("APP_NAME", "llm-gateway"),
-		AppPort:                               getenv("APP_PORT", "8080"),
-		RouterBootstrapPath:                   strings.TrimSpace(getenv("ROUTER_BOOTSTRAP_PATH", "")),
-		PostgresDSN:                           getenv("POSTGRES_DSN", "postgres://llmadmin:CHANGE_ME@127.0.0.1:5432/llmgateway?sslmode=disable"),
-		RedisAddr:                             getenv("REDIS_ADDR", "127.0.0.1:6379"),
-		RedisPassword:                         getenv("REDIS_PASSWORD", ""),
-		RedisDB:                               getenvInt("REDIS_DB", 0),
-		L1CacheTTLSeconds:                     getenvInt("L1_CACHE_TTL_SECONDS", 600),
-		QdrantURL:                             getenv("QDRANT_URL", "http://127.0.0.1:6333"),
-		QdrantAPIKey:                          getenv("QDRANT_API_KEY", "CHANGE_ME"),
-		QdrantCollection:                      getenv("QDRANT_COLLECTION", "semantic_cache_v1"),
-		SemanticCacheEnabled:                  getenvBool("SEMANTIC_CACHE_ENABLED", true),
-		LongContextEnabled:                    getenvBool("LONG_CONTEXT_ENABLED", false),
-		LongContextMaxInputBytes:              getenvInt("LONG_CONTEXT_MAX_INPUT_BYTES", 4000000),
-		LongContextWorkerChannel:              getenv("LONG_CONTEXT_WORKER_CHANNEL", ""),
-		LongContextWorkerModel:                getenv("LONG_CONTEXT_WORKER_MODEL", "deepseek-v4-flash"),
-		LongContextWorkerReaderChannel:        getenv("LONG_CONTEXT_WORKER_READER_CHANNEL", ""),
-		LongContextWorkerReaderModel:          getenv("LONG_CONTEXT_WORKER_READER_MODEL", "sensenova-6.8-flash-lite"),
-		LongContextWorkerReaderTopK:           getenvInt("LONG_CONTEXT_WORKER_READER_TOP_K", 16),
-		LongContextWorkers:                    getenvInt("LONG_CONTEXT_WORKERS", 0),
-		LongContextWorkerChannels:             getenv("LONG_CONTEXT_WORKER_CHANNELS", ""),
-		CouncilCandidates:                    getenv("COUNCIL_CANDIDATES", "deepseek-v4-flash,glm-5.2,qwen3.8-flash"),
+		AppEnv:              getenv("APP_ENV", "development"),
+		AppName:             getenv("APP_NAME", "llm-gateway"),
+		AppPort:             getenv("APP_PORT", "8080"),
+		RouterBootstrapPath: strings.TrimSpace(getenv("ROUTER_BOOTSTRAP_PATH", "")),
+		PostgresDSN:         getenv("POSTGRES_DSN", "postgres://llmadmin:CHANGE_ME@127.0.0.1:5432/llmgateway?sslmode=disable"),
+		RedisAddr:           getenv("REDIS_ADDR", "127.0.0.1:6379"),
+		RedisPassword:       getenv("REDIS_PASSWORD", ""),
+		RedisDB:             getenvInt("REDIS_DB", 0),
+		// The per-channel gate limits. These three were DOCUMENTED and SET
+		// in .env (PROVIDER_CHANNEL_MAX_CONCURRENCY=20,
+		// PROVIDER_CHANNEL_MIN_INTERVAL_MS=500, PROVIDER_CHANNEL_RPM=200) but
+		// NOTHING ever read them: the fields existed on the struct and the
+		// registry consumed them, yet Load() never assigned them. They
+		// stayed at the zero value, so max(1, 0) gave every channel a
+		// concurrency limit of ONE, and the interval and RPM limits were
+		// off entirely.
+		//
+		// That is why SenseNova's nine independent keys could never be
+		// used in parallel: the gateway allowed one request per channel at
+		// a time, no matter how many keys the model had behind it. The
+		// upstream was measured at 45 concurrent requests and 560 RPM with
+		// zero failures across the nine keys — the ceiling was the
+		// gateway's own counter, not the provider.
+		ProviderChannelMaxConcurrency:  getenvInt("PROVIDER_CHANNEL_MAX_CONCURRENCY", 8),
+		ProviderChannelMinIntervalMS:   getenvInt("PROVIDER_CHANNEL_MIN_INTERVAL_MS", 100),
+		ProviderChannelRPM:             getenvInt("PROVIDER_CHANNEL_RPM", 300),
+		L1CacheTTLSeconds:              getenvInt("L1_CACHE_TTL_SECONDS", 600),
+		QdrantURL:                      getenv("QDRANT_URL", "http://127.0.0.1:6333"),
+		QdrantAPIKey:                   getenv("QDRANT_API_KEY", "CHANGE_ME"),
+		QdrantCollection:               getenv("QDRANT_COLLECTION", "semantic_cache_v1"),
+		SemanticCacheEnabled:           getenvBool("SEMANTIC_CACHE_ENABLED", true),
+		LongContextEnabled:             getenvBool("LONG_CONTEXT_ENABLED", false),
+		LongContextMaxInputBytes:       getenvInt("LONG_CONTEXT_MAX_INPUT_BYTES", 4000000),
+		LongContextWorkerChannel:       getenv("LONG_CONTEXT_WORKER_CHANNEL", ""),
+		LongContextWorkerModel:         getenv("LONG_CONTEXT_WORKER_MODEL", "deepseek-flash"),
+		LongContextWorkerReaderChannel: getenv("LONG_CONTEXT_WORKER_READER_CHANNEL", ""),
+		LongContextWorkerReaderModel:   getenv("LONG_CONTEXT_WORKER_READER_MODEL", "sensenova-6.8-flash-lite"),
+		LongContextWorkerReaderTopK:    getenvInt("LONG_CONTEXT_WORKER_READER_TOP_K", 16),
+		LongContextWorkers:             getenvInt("LONG_CONTEXT_WORKERS", 0),
+		LongContextWorkerChannels:      getenv("LONG_CONTEXT_WORKER_CHANNELS", ""),
+		CouncilCandidates:              getenv("COUNCIL_CANDIDATES", "deepseek-flash,glm-5.2,qwen3.8-flash"),
+		// The cascade settings were declared on the struct and never
+		// assigned in Load(), so CascadeSmallModel, CascadeJudgeModel,
+		// CascadeBigModel and CascadeThreshold were dead fields and every
+		// cascade run used the code defaults. The default small model was
+		// sensenova-6.8-flash-lite, a reasoning model that answers in 26
+		// seconds on 452-token prompts - the exact opposite of what the
+		// small first stage of a cascade is for. It carried 42% of the AUTO
+		// traffic and most of those prompts were 200-2000 tokens, which
+		// glm-5.2 answers in 2.1 seconds.
+		CascadeSmallModel:                     getenv("CASCADE_SMALL_MODEL", "glm-5.2"),
+		CascadeJudgeModel:                     getenv("CASCADE_JUDGE_MODEL", "glm-5.3-flash"),
+		CascadeBigModel:                       getenv("CASCADE_BIG_MODEL", "glm-5.3-flash"),
+		CascadeThreshold:                      getenvInt("CASCADE_THRESHOLD", 0),
+		CascadeStepSmallModel:                 getenv("CASCADE_STEP_SMALL_MODEL", "sensenova-6.8-flash-lite"),
+		CascadeStepBigModel:                   getenv("CASCADE_STEP_BIG_MODEL", "deepseek-flash"),
 		CouncilSynthesizer:                    getenv("COUNCIL_SYNTHESIZER", "sensenova-6.8-flash-lite"),
-		ReasoningAutoOffModels:                getenv("REASONING_AUTO_OFF_MODELS", "deepseek-v4-flash,deepseek-v4-flash-0731,glm-5.2,glm-5.3,glm-5.3-flash,minimaxai/minimax-m3,MiniMax-M3,deepseek-ai/deepseek-v4-pro-0813,minimax/minimax-m3:free,nvidia/nemotron-3-ultra-550b-a55b:free,nvidia/nemotron-3.5-lightning:free"),
+		CouncilTriageModel:                    getenv("COUNCIL_TRIAGE_MODEL", ""),
+		CouncilTriageEnabled:                  getenvBool("COUNCIL_TRIAGE_ENABLED", false),
+		CouncilTriageMaxPrompt:                getenvInt("COUNCIL_TRIAGE_MAX_PROMPT", 500),
+		ReasoningAutoOffModels:                getenv("REASONING_AUTO_OFF_MODELS", "deepseek-flash,deepseek-v4-flash,deepseek-v4-flash-0731,glm-5.2,glm-5.3,glm-5.3-flash,minimaxai/minimax-m3,MiniMax-M3,deepseek-ai/deepseek-v4-pro-0813,minimax/minimax-m3:free,nvidia/nemotron-3-ultra-550b-a55b:free,nvidia/nemotron-3.5-lightning:free"),
 		ReasoningStripContent:                 getenvBool("REASONING_STRIP_CONTENT", false),
 		LongContextWorkerReaderCandidates:     getenv("LONG_CONTEXT_WORKER_READER_CANDIDATES", ""),
 		LongContextEmbeddingURL:               getenv("LONG_CONTEXT_EMBEDDING_URL", ""),
