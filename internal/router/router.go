@@ -77,6 +77,15 @@ type Ability struct {
 
 const autoContextWindow = 1_048_576
 
+// autoSmallModels: verified small-window free models allowed into AUTO for
+// short requests only (contextbudget.Fits still gates by real window).
+// Declared via SetModelContextWindows default (1M) so unknown-model filter
+// does not drop them; real capacity enforced per-request by Fits().
+var autoSmallModels = map[string]int{
+	"mimo-v2.5-free":                  200000,
+	"muse-spark-1.3-contributor-free": 200000,
+}
+
 type Router struct {
 	defaultModel       string
 	defaultProv        string
@@ -87,13 +96,17 @@ type Router struct {
 	globalPolicy       Policy
 	prefixAffinity     map[string]string
 	prefixAffinityOn   bool
+	affinityStore      func(family string) (string, bool) // cross-instance pin lookup
+	affinitySave       func(family, model string)         // cross-instance pin write
 	modelChannels      map[string][]string
 	directModels       map[string]bool
 	metrics            map[string]HistoricalMetrics
 	healthCheck        func(provider string) bool
 	contextWindows     map[string]int // declared/provider context window
 	safeContextWindows map[string]int // measured safe execution window
-	modelScores        map[string]struct{ Health, Latency float64 }
+	modelScores        map[string]ModelScore
+	scoresMu           sync.RWMutex
+	affinityMu         sync.RWMutex
 	persistScore       func(model string, health, latency float64)
 	thompsonEnabled    bool
 	thompsonDist       map[string][2]float64 // task:model -> [alpha, beta] posterior
@@ -214,7 +227,8 @@ func (r *Router) SetChannels(channels []Channel) {
 		if channel.Weight == 0 {
 			channel.Weight = 1
 		}
-		r.channels[strings.ToLower(strings.TrimSpace(channel.ID))] = channel
+		rtKey := strings.ToLower(strings.TrimSpace(channel.ID)) + ":" + strings.ToLower(strings.TrimSpace(channel.Model))
+		r.channels[rtKey] = channel
 	}
 }
 
@@ -307,9 +321,18 @@ func (r *Router) Decide(req providers.ChatCompletionRequest) Decision {
 		knownWindows := 0
 		for _, item := range pool {
 			window := r.declaredContextWindow(item.ID)
-			// AUTO is a homogeneous 1M pool. Unknown and smaller-window
-			// models are excluded instead of being selected for short requests.
-			if window != autoContextWindow {
+			// Verified small models always use their real window (declared
+			// defaults to 1M for every pool model at startup, which would
+			// over-admit them for long requests). Fits below still gates.
+			if small, ok := autoSmallModels[strings.ToLower(strings.TrimSpace(item.ID))]; ok {
+				window = small
+			} else if window < autoContextWindow {
+				// AUTO is a homogeneous 1M pool: a model joins it when it can
+				// serve at least 1M. A model that declares MORE than 1M (e.g.
+				// glm-5.2 at 2M) is not excluded by the old `!=` test — it was
+				// filtered out for being too capable, leaving the pool with a
+				// single candidate and every AUTO request pinned to it. Only
+				// unknown (0) and smaller-window models are excluded now.
 				continue
 			}
 			knownWindows++
@@ -325,9 +348,36 @@ func (r *Router) Decide(req providers.ChatCompletionRequest) Decision {
 
 	// Sticky routing by prompt prefix (AUTO mode only, no explicit model).
 	if r.prefixAffinityOn && strings.TrimSpace(req.PrefixFamily) != "" {
-		if pinned := r.prefixAffinity[req.PrefixFamily]; pinned != "" {
+		r.affinityMu.RLock()
+		pinned := r.prefixAffinity[req.PrefixFamily]
+		r.affinityMu.RUnlock()
+		// Cross-instance: nginx round-robins 3 gateway processes, each with its
+		// own map. Consult the shared store when the local map misses.
+		if pinned == "" && r.affinityStore != nil {
+			if v, ok := r.affinityStore(req.PrefixFamily); ok {
+				pinned = v
+			}
+		}
+		// A pin outlives pool edits (24h TTL in Redis), so a model removed from
+		// DEFAULT_MODEL_POOL would keep receiving AUTO traffic and bypass the
+		// pool's capacity rules. Ignore pins that are no longer pool members.
+		if pinned != "" && len(r.defaultPool) > 0 && !r.defaultPool[strings.ToLower(strings.TrimSpace(pinned))] {
+			pinned = ""
+		}
+		if pinned != "" {
 			if prof := r.lookup(pinned); prof.Provider != "" {
 				decision := Decision{Model: prof.ID, Provider: prof.Provider, Task: task, RouteMode: "prefix_affinity", Reason: "prefix_family pinned to previous model", Scores: []CandidateScore{{Model: prof.ID, Provider: prof.Provider, Task: prof.Task, TotalScore: 1.0, Reason: "sticky prefix"}}}
+				// The pinned model is a single point of failure unless the decision
+				// carries a fallback chain: a dead/flaky pin (404 on its channel)
+				// returned a raw 500 to the caller. Append the ranked rest of the
+				// pool so the server failover loop has next candidates. (2026-10-28)
+				for _, sc := range r.scoreCandidates(pool, task) {
+					if strings.EqualFold(sc.Model, prof.ID) {
+						continue
+					}
+					decision.Scores = append(decision.Scores, sc)
+					decision.FallbackChain = append(decision.FallbackChain, FallbackRoute{Model: sc.Model, Provider: sc.Provider, Reason: "prefix_affinity fallback"})
+				}
 				if channel, ok := r.channelForModel(prof.ID); ok {
 					decision.Channel = channel.ID
 					decision.Provider = channel.Provider
@@ -480,23 +530,55 @@ func (r *Router) decideByControlPlane(req providers.ChatCompletionRequest, task,
 	return decision, true
 }
 
+// classifyText extracts the text a task decision should be made from.
+//
+// Only user turns are considered, and normally only the last one: the task is
+// what the user is asking for now. When the last turn is too short to classify
+// on its own (a bare "改成 python 的" needs the turn before it), the previous
+// user turn is prepended.
+func classifyText(msgs []providers.ChatMessage) string {
+	var users []string
+	for _, m := range msgs {
+		if strings.EqualFold(strings.TrimSpace(m.Role), "user") {
+			users = append(users, strings.ToLower(m.Content))
+		}
+	}
+	if len(users) == 0 {
+		return ""
+	}
+	last := users[len(users)-1]
+	if len(last) < 24 && len(users) > 1 {
+		return users[len(users)-2] + " " + last
+	}
+	return last
+}
+
+// ClassifyTask maps a request to code / analysis / general based on the
+// user's request text (see classifyText). Exported so the council usage
+// path can record the same task the AUTO router computed.
+func ClassifyTask(req providers.ChatCompletionRequest) string {
+	return classifyTask(req)
+}
+
 func classifyTask(req providers.ChatCompletionRequest) string {
 	if hint := strings.TrimSpace(strings.ToLower(req.TaskHint)); hint != "" {
 		return hint
 	}
-	buf := getBuffer()
-	for i, msg := range req.Messages {
-		if i > 0 {
-			buf.WriteByte(' ')
-		}
-		buf.WriteString(strings.ToLower(msg.Content))
-	}
-	text := buf.String()
-	putBuffer(buf)
+	// Classify the user's actual request, not the whole conversation:
+	// concatenating every message let a system prompt (or one old assistant
+	// turn) mentioning "code" flip the task for the entire thread.
+	text := classifyText(req.Messages)
 	switch {
-	case strings.Contains(text, "code"), strings.Contains(text, "golang"), strings.Contains(text, "python"), strings.Contains(text, "hello world"), strings.Contains(text, "软件"), strings.Contains(text, "开发"), strings.Contains(text, "代码"):
+	case strings.Contains(text, "code"), strings.Contains(text, "golang"), strings.Contains(text, "python"), strings.Contains(text, "hello world"), strings.Contains(text, "软件"), strings.Contains(text, "开发"), strings.Contains(text, "代码"),
+		strings.Contains(text, "bash"), strings.Contains(text, "shell"), strings.Contains(text, "shellcode"),
+		strings.Contains(text, "javascript"), strings.Contains(text, "typescript"), strings.Contains(text, "java "),
+		strings.Contains(text, "rust"), strings.Contains(text, "c++"), strings.Contains(text, "sql"),
+		strings.Contains(text, "docker"), strings.Contains(text, "kubernetes"), strings.Contains(text, "nginx"),
+		strings.Contains(text, "正则"), strings.Contains(text, "脚本"), strings.Contains(text, "函数"), strings.Contains(text, "接口"),
+		strings.Contains(text, "函数"), strings.Contains(text, "编译"), strings.Contains(text, "调试"):
 		return "code"
-	case strings.Contains(text, "analyze"), strings.Contains(text, "分析"), strings.Contains(text, "report"), strings.Contains(text, "总结"):
+	case strings.Contains(text, "analyze"), strings.Contains(text, "分析"), strings.Contains(text, "report"), strings.Contains(text, "总结"),
+		strings.Contains(text, "归纳"), strings.Contains(text, "对比"), strings.Contains(text, "评估"):
 		return "analysis"
 	default:
 		return "general"
@@ -529,10 +611,17 @@ func filterCandidates(registry []ModelProfile, candidates []string) []ModelProfi
 
 func (r *Router) lookupChannel(channelID string) (Channel, bool) {
 	r.initializeControlPlane()
-	channel, ok := r.channels[strings.ToLower(strings.TrimSpace(channelID))]
-	return channel, ok
+	key := strings.ToLower(strings.TrimSpace(channelID))
+	if ch, ok := r.channels[key]; ok {
+		return ch, true
+	}
+	for _, ch := range r.channels {
+		if strings.ToLower(strings.TrimSpace(ch.ID)) == key {
+			return ch, true
+		}
+	}
+	return Channel{}, false
 }
-
 
 func (r *Router) lookupAbility(abilityID string) (Ability, bool) {
 	r.initializeControlPlane()
@@ -556,6 +645,17 @@ func normalizedRouteMode(mode string) string {
 	return "auto"
 }
 
+// ModelScore is a model's learned identity card. Health and Latency come from
+// live usage; Capability and CostScore are the data-derived capability tier and
+// cost efficiency. A zero field means "unknown — fall back to the static
+// ModelProfile value", so older persisted score maps keep working unchanged.
+type ModelScore struct {
+	Health     float64
+	Latency    float64
+	Capability float64 // 0 = unknown
+	CostScore  float64 // 0 = unknown
+}
+
 func (r *Router) scoreCandidates(models []ModelProfile, targetTask string) []CandidateScore {
 	scores := make([]CandidateScore, 0, len(models))
 	for _, item := range models {
@@ -567,17 +667,38 @@ func (r *Router) scoreCandidates(models []ModelProfile, targetTask string) []Can
 		reason := "general weighted routing"
 		if item.Task == targetTask {
 			taskBoost = 1.0
-			reason = "task-based routing matched model capability"
+			// Only claim a capability match when the match is discriminating.
+			// With every model declaring "general", a general request matches
+			// all of them and the phrase reads as signal where there is none.
+			if targetTask == "general" {
+				reason = "general weighted routing"
+			} else {
+				reason = "task-based routing matched model capability"
+			}
 		}
 		health := item.HealthScore
 		latency := item.LatencyScore
+		capability := item.Capability
 		if r != nil {
-			if ls, ok := r.modelScores[strings.ToLower(strings.TrimSpace(item.ID))]; ok && ls.Health > 0 {
-				health = ls.Health
-				latency = ls.Latency
+			r.scoresMu.RLock()
+			ls, ok := r.modelScores[strings.ToLower(strings.TrimSpace(item.ID))]
+			r.scoresMu.RUnlock()
+			if ok {
+				if ls.Health > 0 {
+					health = ls.Health
+				}
+				if ls.Latency > 0 {
+					latency = ls.Latency
+				}
+				if ls.Capability > 0 {
+					capability = ls.Capability
+				}
 			}
 		}
-		total := item.Capability*0.45*taskBoost + item.CostScore*0.20 + latency*0.15 + health*0.20
+		// Cost is intentionally excluded from AUTO routing (pool-wide policy,
+		// 2026-10-28): free-tier pool, competition is on capability/latency/health only.
+		// Weights renormalized to sum 1.0 after dropping costScore*0.20.
+		total := capability*0.45*taskBoost + latency*0.30 + health*0.25
 		// A learned health score below 0.5 means the model has been failing in
 		// production. Without the penalty a single fully-healthy upstream can
 		// outrank every other pool model permanently, which leaves AUTO with no
@@ -590,6 +711,15 @@ func (r *Router) scoreCandidates(models []ModelProfile, targetTask string) []Can
 	}
 	sort.Slice(scores, func(i, j int) bool { return scores[i].TotalScore > scores[j].TotalScore })
 	return scores
+}
+
+// EffectiveScores returns every routable registered model's live routing score,
+// computed with exactly the formula scoreCandidates applies (including learned
+// health/latency/capability/cost and the degraded-health penalty). This is the
+// truthful answer to "what are AUTO's actual routing scores" — the /v1/models
+// ModelProfile fields are only the static seed and must not be read as the rank.
+func (r *Router) EffectiveScores() []CandidateScore {
+	return r.scoreCandidates(r.registry, "general")
 }
 
 type HistoricalMetrics struct {
@@ -623,7 +753,11 @@ func (r *Router) thompsonSample(task, model string) float64 {
 		ab = [2]float64{1, 1}
 	}
 	alpha, beta := ab[0], ab[1]
-	// Normal approximation when sample count is large; mean otherwise.
+	// Normal approximation when sample count is large; true Beta draw otherwise.
+	// Sparse posteriors must SAMPLE, not return the mean: the mean collapses every
+	// cold model to the same 0.5, argmax then locks AUTO onto the incumbent and
+	// new pool members never accumulate observations (exploration deadlock,
+	// 2026-10-28). High variance at low counts is the exploration mechanism.
 	if alpha+beta > 30 {
 		mean := alpha / (alpha + beta)
 		variance := (alpha * beta) / ((alpha + beta) * (alpha + beta) * (alpha + beta + 1))
@@ -636,7 +770,45 @@ func (r *Router) thompsonSample(task, model string) float64 {
 		}
 		return v
 	}
-	return alpha / (alpha + beta)
+	return sampleBeta(alpha, beta)
+}
+
+// sampleGamma draws from Gamma(shape) via Marsaglia-Tsang (shape >= 1 path,
+// boost for shape < 1). Used by sampleBeta for Thompson posterior draws.
+func sampleGamma(shape float64) float64 {
+	if shape < 1 {
+		return sampleGamma(shape+1) * math.Pow(rand.Float64(), 1.0/shape)
+	}
+	d := shape - 1.0/3.0
+	c := 1.0 / math.Sqrt(9.0*d)
+	for {
+		var x, v float64
+		for {
+			x = rand.NormFloat64()
+			v = 1.0 + c*x
+			if v > 0 {
+				break
+			}
+		}
+		v = v * v * v
+		u := rand.Float64()
+		if u < 1-0.0331*x*x*x*x {
+			return d * v
+		}
+		if math.Log(u) < 0.5*x*x+d*(1-v+math.Log(v)) {
+			return d * v
+		}
+	}
+}
+
+// sampleBeta draws from Beta(a, b) via two gamma draws: X/(X+Y).
+func sampleBeta(a, b float64) float64 {
+	x := sampleGamma(a)
+	y := sampleGamma(b)
+	if x+y <= 0 {
+		return 0.5
+	}
+	return x / (x + y)
 }
 
 // thompsonUpdate adjusts the Beta posterior with the EMA-derived reward.
@@ -661,18 +833,23 @@ func (r *Router) RecordFeedback(task, model string, latencyMs float64, cost floa
 	if model == "" {
 		return
 	}
-	if r.modelScores == nil {
-		r.modelScores = make(map[string]struct{ Health, Latency float64 })
-	}
-	prev, ok := r.modelScores[model]
-	if !ok {
-		prev = struct{ Health, Latency float64 }{Health: 0.95, Latency: 0.92}
-	}
 	successScore := 0.0
 	if success {
 		successScore = 1.0
 	}
 	latencyObserved := 1.0 - math.Min(1.0, latencyMs/5000.0)
+
+	// modelScores is written on every request (via writeBillingAsync) and by
+	// the periodic SetModelScores loader. Without this lock Go aborts the whole
+	// process with "fatal error: concurrent map writes".
+	r.scoresMu.Lock()
+	if r.modelScores == nil {
+		r.modelScores = make(map[string]ModelScore)
+	}
+	prev, ok := r.modelScores[model]
+	if !ok {
+		prev = ModelScore{Health: 0.95, Latency: 0.92}
+	}
 	health := 0.7*prev.Health + 0.3*successScore
 	latency := 0.7*prev.Latency + 0.3*latencyObserved
 	if health < 0.05 {
@@ -681,7 +858,14 @@ func (r *Router) RecordFeedback(task, model string, latencyMs float64, cost floa
 	if latency < 0.05 {
 		latency = 0.05
 	}
-	r.modelScores[model] = struct{ Health, Latency float64 }{Health: health, Latency: latency}
+	r.modelScores[model] = ModelScore{
+		Health:     health,
+		Latency:    latency,
+		Capability: prev.Capability,
+		CostScore:  prev.CostScore,
+	}
+	r.scoresMu.Unlock()
+
 	if r.persistScore != nil {
 		r.persistScore(model, health, latency)
 	}
@@ -738,6 +922,10 @@ func (r *Router) LoadHistoricalMetrics(metrics map[string]HistoricalMetrics) {
 func (r *Router) SetProviderHealthChecker(check func(provider string) bool) {
 	r.healthCheck = check
 }
+func (r *Router) SetAffinityStore(load func(family string) (string, bool), save func(family, model string)) {
+	r.affinityStore = load
+	r.affinitySave = save
+}
 func (r *Router) SetPrefixFamilyAffinity(on bool) {
 	if r.prefixAffinity == nil {
 		r.prefixAffinity = make(map[string]string)
@@ -781,19 +969,26 @@ func (r *Router) prefixAffinityPin(family, provider string) string {
 	if !r.prefixAffinityOn || family == "" {
 		return ""
 	}
+	r.affinityMu.Lock()
+	defer r.affinityMu.Unlock()
 	if p, ok := r.prefixAffinity[family]; ok {
 		return p
 	}
 	if provider != "" {
 		r.prefixAffinity[family] = provider
+		if r.affinitySave != nil {
+			r.affinitySave(family, provider)
+		}
 	}
 	return provider
 }
 
 // SetModelScores loads persisted per-model health/latency scores (startup).
-func (r *Router) SetModelScores(scores map[string]struct{ Health, Latency float64 }) {
+func (r *Router) SetModelScores(scores map[string]ModelScore) {
+	r.scoresMu.Lock()
+	defer r.scoresMu.Unlock()
 	if r.modelScores == nil {
-		r.modelScores = make(map[string]struct{ Health, Latency float64 })
+		r.modelScores = make(map[string]ModelScore)
 	}
 	for m, s := range scores {
 		r.modelScores[strings.ToLower(strings.TrimSpace(m))] = s
