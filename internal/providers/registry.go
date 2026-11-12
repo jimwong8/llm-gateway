@@ -54,6 +54,7 @@ type Registry struct {
 	channelRPM         int
 	coolDowns          map[string]time.Time
 	modelCoolDowns     map[string]time.Time
+	modelCoolStreak    map[string]int
 	budgetMu           sync.Mutex
 	budgetWindow       map[string]*channelBudget
 	budgetCalls        int
@@ -91,6 +92,7 @@ func NewRegistry(cfg config.Config, fallback Provider, items ...Provider) *Regis
 		channelRPM:         max(0, cfg.ProviderChannelRPM),
 		coolDowns:          map[string]time.Time{},
 		modelCoolDowns:     map[string]time.Time{},
+		modelCoolStreak:    map[string]int{},
 		budgetWindow:       map[string]*channelBudget{},
 		budgetCalls:        envIntDefault("GATEWAY_CHANNEL_5H_BUDGET", 0),
 		budgetSpan:         5 * time.Hour,
@@ -258,7 +260,8 @@ func (r *Registry) HasChannelsForModel(model string) bool {
 // stable registration index. It enables fallback to try different credentials.
 //
 // Channels that are cooling down (429/quota) or over their rolling budget are
-// skipped, scanning forward from index. Returning one of them only buys a
+// skipped; the scan wraps around, so an index past the end simply starts the
+// circle at index%len(ids). Returning one of them only buys a
 // guaranteed failure: the fallback chain used to land on an exhausted SenseNova
 // key every couple of minutes because the index-based lookup ignored the shared
 // cooldown that PreferredChannelForModel already honours.
@@ -295,6 +298,53 @@ func channelCooldownKey(id string) string {
 	return "llm-gateway:channel-cooldown:" + strings.ToLower(strings.TrimSpace(id))
 }
 
+type cooldownPrefixRule struct {
+	prefix   string
+	duration time.Duration
+}
+
+var (
+	cooldownPrefixMu    sync.Mutex
+	cooldownPrefixRaw   string
+	cooldownPrefixCache []cooldownPrefixRule
+)
+
+// cooldownPrefixRules parses CHANNEL_COOLDOWN_PREFIXES once per distinct value.
+// The parser used to run inside the per-failure path; the cache keeps the hot
+// routing loop allocation-free while still following an env edit.
+func cooldownPrefixRules() []cooldownPrefixRule {
+	raw := strings.TrimSpace(os.Getenv("CHANNEL_COOLDOWN_PREFIXES"))
+	cooldownPrefixMu.Lock()
+	defer cooldownPrefixMu.Unlock()
+	if raw == cooldownPrefixRaw {
+		return cooldownPrefixCache
+	}
+	var rules []cooldownPrefixRule
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		pfx, secStr, ok := strings.Cut(part, ":")
+		if !ok {
+			continue
+		}
+		pfx = strings.ToLower(strings.TrimSpace(pfx))
+		n, err := strconv.Atoi(strings.TrimSpace(secStr))
+		if pfx == "" || err != nil || n <= 0 {
+			continue
+		}
+		rules = append(rules, cooldownPrefixRule{prefix: pfx, duration: time.Duration(n) * time.Second})
+	}
+	cooldownPrefixRaw = raw
+	cooldownPrefixCache = rules
+	return rules
+}
+
+// cooldownRedisTimeout bounds every cooldown lookup: routing must not block on a
+// slow Redis, it must fall back to the in-process map instead.
+const cooldownRedisTimeout = 150 * time.Millisecond
+
 // channelCooldownDuration is how long an exhausted channel is skipped when no
 // per-prefix override matches. The default matches the previous behaviour.
 func channelCooldownDuration() time.Duration {
@@ -314,34 +364,19 @@ func channelCooldownDuration() time.Duration {
 func channelCooldownDurationFor(id string) time.Duration {
 	low := strings.ToLower(strings.TrimSpace(id))
 	if low != "" {
-		if v := strings.TrimSpace(os.Getenv("CHANNEL_COOLDOWN_PREFIXES")); v != "" {
-			var best time.Duration
-			bestLen := -1
-			for _, part := range strings.Split(v, ",") {
-				part = strings.TrimSpace(part)
-				if part == "" {
-					continue
-				}
-				pfx, secStr, ok := strings.Cut(part, ":")
-				if !ok {
-					continue
-				}
-				pfx = strings.ToLower(strings.TrimSpace(pfx))
-				if pfx == "" || !strings.HasPrefix(low, pfx) {
-					continue
-				}
-				n, err := strconv.Atoi(strings.TrimSpace(secStr))
-				if err != nil || n <= 0 {
-					continue
-				}
-				if len(pfx) > bestLen {
-					bestLen = len(pfx)
-					best = time.Duration(n) * time.Second
-				}
+		var best time.Duration
+		bestLen := -1
+		for _, rule := range cooldownPrefixRules() {
+			if !strings.HasPrefix(low, rule.prefix) {
+				continue
 			}
-			if best > 0 {
-				return best
+			if len(rule.prefix) > bestLen {
+				bestLen = len(rule.prefix)
+				best = rule.duration
 			}
+		}
+		if best > 0 {
+			return best
 		}
 	}
 	if v := strings.TrimSpace(os.Getenv("CHANNEL_COOLDOWN_SECONDS")); v != "" {
@@ -392,14 +427,47 @@ func modelCooldownLocalKey(channel, model string) string {
 	return strings.ToLower(strings.TrimSpace(channel)) + "|" + strings.ToLower(strings.TrimSpace(model))
 }
 
+// modelCooldownMaxBackoff caps the escalated cooldown of a repeatedly throttled
+// (channel, model) pair.
+const modelCooldownMaxBackoff = 2 * time.Hour
+
+// escalateModelCooldown doubles the cooldown for every consecutive throttle on
+// the same pair (20m -> 40m -> 80m -> 2h). A pool that is simply out of credit
+// for the rest of the window should stop being probed every 20 minutes; a pair
+// that recovers gets its streak cleared by the next success.
+func (r *Registry) escalateModelCooldown(base time.Duration, streak int) time.Duration {
+	if base <= 0 {
+		return base
+	}
+	if streak < 1 {
+		streak = 1
+	}
+	d := base
+	for i := 1; i < streak && d < modelCooldownMaxBackoff; i++ {
+		d *= 2
+	}
+	if d > modelCooldownMaxBackoff {
+		d = modelCooldownMaxBackoff
+	}
+	return d
+}
+
 // markModelCooldownLocked cools one (channel, model) pair. The caller holds r.mu.
 func (r *Registry) markModelCooldownLocked(channel, model string, d time.Duration) {
 	if strings.TrimSpace(channel) == "" || strings.TrimSpace(model) == "" || d <= 0 {
 		return
 	}
-	r.modelCoolDowns[modelCooldownLocalKey(channel, model)] = time.Now().Add(d)
+	if r.modelCoolStreak == nil {
+		r.modelCoolStreak = map[string]int{}
+	}
+	local := modelCooldownLocalKey(channel, model)
+	r.modelCoolStreak[local]++
+	d = r.escalateModelCooldown(d, r.modelCoolStreak[local])
+	r.modelCoolDowns[local] = time.Now().Add(d)
 	if r.redis != nil {
-		_ = r.redis.Set(context.Background(), modelCooldownKey(channel, model), "1", d).Err()
+		ctx, cancel := context.WithTimeout(context.Background(), cooldownRedisTimeout)
+		defer cancel()
+		_ = r.redis.Set(ctx, modelCooldownKey(channel, model), "1", d).Err()
 	}
 }
 
@@ -409,7 +477,10 @@ func (r *Registry) isModelCoolingDown(channel, model string) bool {
 		return false
 	}
 	if r.redis != nil {
-		if n, err := r.redis.Exists(context.Background(), modelCooldownKey(channel, model)).Result(); err == nil && n > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), cooldownRedisTimeout)
+		n, err := r.redis.Exists(ctx, modelCooldownKey(channel, model)).Result()
+		cancel()
+		if err == nil && n > 0 {
 			return true
 		}
 	}
@@ -1091,6 +1162,17 @@ func (r *Registry) recordSuccess(name string, latency time.Duration) {
 	state.LatencyMS = latency.Milliseconds()
 	state.CheckedAt = time.Now().UTC()
 	state.OpenedUntil = time.Time{}
+	// A success on this channel means the throttle cleared: drop the escalation
+	// for every model it serves so the next 429 starts again from the base
+	// cooldown instead of an inherited 2h penalty.
+	if len(r.modelCoolStreak) > 0 {
+		pfx := strings.ToLower(strings.TrimSpace(name)) + "|"
+		for k := range r.modelCoolStreak {
+			if strings.HasPrefix(k, pfx) {
+				delete(r.modelCoolStreak, k)
+			}
+		}
+	}
 }
 
 func (r *Registry) recordFailure(name string, latency time.Duration, err error) {
