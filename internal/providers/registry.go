@@ -53,6 +53,7 @@ type Registry struct {
 	channelGateTTL     time.Duration
 	channelRPM         int
 	coolDowns          map[string]time.Time
+	modelCoolDowns     map[string]time.Time
 	budgetMu           sync.Mutex
 	budgetWindow       map[string]*channelBudget
 	budgetCalls        int
@@ -89,6 +90,7 @@ func NewRegistry(cfg config.Config, fallback Provider, items ...Provider) *Regis
 		channelGateTTL:     5 * time.Minute,
 		channelRPM:         max(0, cfg.ProviderChannelRPM),
 		coolDowns:          map[string]time.Time{},
+		modelCoolDowns:     map[string]time.Time{},
 		budgetWindow:       map[string]*channelBudget{},
 		budgetCalls:        envIntDefault("GATEWAY_CHANNEL_5H_BUDGET", 0),
 		budgetSpan:         5 * time.Hour,
@@ -254,14 +256,27 @@ func (r *Registry) HasChannelsForModel(model string) bool {
 // It is used as a final guard against synthetic legacy channels such as openai:model.
 // ChannelForModelAt returns a distinct registered channel for a model by
 // stable registration index. It enables fallback to try different credentials.
+//
+// Channels that are cooling down (429/quota) or over their rolling budget are
+// skipped, scanning forward from index. Returning one of them only buys a
+// guaranteed failure: the fallback chain used to land on an exhausted SenseNova
+// key every couple of minutes because the index-based lookup ignored the shared
+// cooldown that PreferredChannelForModel already honours.
 func (r *Registry) ChannelForModelAt(model string, index int) (string, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	ids := r.channelModelIDs[strings.ToLower(strings.TrimSpace(model))]
-	if index < 0 || index >= len(ids) {
+	if len(ids) == 0 || index < 0 {
 		return "", false
 	}
-	return ids[index], true
+	for offset := 0; offset < len(ids); offset++ {
+		id := ids[(index+offset)%len(ids)]
+		if r.isChannelCoolingDown(id) || r.isModelCoolingDown(id, model) || r.budgetExhausted(id) {
+			continue
+		}
+		return id, true
+	}
+	return "", false
 }
 
 // channelCooldownKey is the Redis key that holds the shared cooldown of a
@@ -280,9 +295,55 @@ func channelCooldownKey(id string) string {
 	return "llm-gateway:channel-cooldown:" + strings.ToLower(strings.TrimSpace(id))
 }
 
-// channelCooldownDuration is how long an exhausted channel is skipped. The
-// default matches the previous per-process behaviour.
+// channelCooldownDuration is how long an exhausted channel is skipped when no
+// per-prefix override matches. The default matches the previous behaviour.
 func channelCooldownDuration() time.Duration {
+	return channelCooldownDurationFor("")
+}
+
+// channelCooldownDurationFor returns the cooldown for one channel id, honouring
+// CHANNEL_COOLDOWN_PREFIXES ("prefix:seconds,prefix:seconds"; the longest
+// matching prefix wins).
+//
+// A 429 from SenseNova means the key's rolling 5h credit pool is empty, not
+// that the upstream is down. With the single global 45s cooldown the router
+// rediscovered the same exhausted key every 45 seconds and burned a round trip
+// on it, three instances at a time; the exhausted keys then dominated the
+// rotation while the four keys that still had credit sat idle. Per-prefix
+// cooldowns let a quota-shaped channel step aside for a realistic duration.
+func channelCooldownDurationFor(id string) time.Duration {
+	low := strings.ToLower(strings.TrimSpace(id))
+	if low != "" {
+		if v := strings.TrimSpace(os.Getenv("CHANNEL_COOLDOWN_PREFIXES")); v != "" {
+			var best time.Duration
+			bestLen := -1
+			for _, part := range strings.Split(v, ",") {
+				part = strings.TrimSpace(part)
+				if part == "" {
+					continue
+				}
+				pfx, secStr, ok := strings.Cut(part, ":")
+				if !ok {
+					continue
+				}
+				pfx = strings.ToLower(strings.TrimSpace(pfx))
+				if pfx == "" || !strings.HasPrefix(low, pfx) {
+					continue
+				}
+				n, err := strconv.Atoi(strings.TrimSpace(secStr))
+				if err != nil || n <= 0 {
+					continue
+				}
+				if len(pfx) > bestLen {
+					bestLen = len(pfx)
+					best = time.Duration(n) * time.Second
+				}
+			}
+			if best > 0 {
+				return best
+			}
+		}
+	}
 	if v := strings.TrimSpace(os.Getenv("CHANNEL_COOLDOWN_SECONDS")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			return time.Duration(n) * time.Second
@@ -313,6 +374,64 @@ func (r *Registry) markChannelCooldownLocked(name string, d time.Duration) {
 	if r.redis != nil {
 		_ = r.redis.Set(context.Background(), channelCooldownKey(key), "1", d).Err()
 	}
+}
+
+// modelCooldownKey is the shared cooldown of one (channel, model) pair.
+//
+// A 429 is a per-model throttle, not a channel outage: SenseNova keeps a
+// dedicated credit pool for flash-lite next to its general pool, so an
+// exhausted general pool says nothing about the sibling model on the same key.
+// Cooling the whole channel on a 429 blacked out a model that still had
+// credit, which is why a burst of glm-5.2 traffic also stopped flash-lite.
+func modelCooldownKey(channel, model string) string {
+	return "llm-gateway:model-cooldown:" + strings.ToLower(strings.TrimSpace(channel)) +
+		"|" + strings.ToLower(strings.TrimSpace(model))
+}
+
+func modelCooldownLocalKey(channel, model string) string {
+	return strings.ToLower(strings.TrimSpace(channel)) + "|" + strings.ToLower(strings.TrimSpace(model))
+}
+
+// markModelCooldownLocked cools one (channel, model) pair. The caller holds r.mu.
+func (r *Registry) markModelCooldownLocked(channel, model string, d time.Duration) {
+	if strings.TrimSpace(channel) == "" || strings.TrimSpace(model) == "" || d <= 0 {
+		return
+	}
+	r.modelCoolDowns[modelCooldownLocalKey(channel, model)] = time.Now().Add(d)
+	if r.redis != nil {
+		_ = r.redis.Set(context.Background(), modelCooldownKey(channel, model), "1", d).Err()
+	}
+}
+
+// isModelCoolingDown reports whether this channel is throttled for this model.
+func (r *Registry) isModelCoolingDown(channel, model string) bool {
+	if strings.TrimSpace(channel) == "" || strings.TrimSpace(model) == "" {
+		return false
+	}
+	if r.redis != nil {
+		if n, err := r.redis.Exists(context.Background(), modelCooldownKey(channel, model)).Result(); err == nil && n > 0 {
+			return true
+		}
+	}
+	until, ok := r.modelCoolDowns[modelCooldownLocalKey(channel, model)]
+	return ok && !until.IsZero() && time.Now().Before(until)
+}
+
+// recordModelFailure is recordFailure with the model at hand, so a quota 429 is
+// scoped to the model that actually hit it instead of the whole channel.
+func (r *Registry) recordModelFailure(name, model string, latency time.Duration, err error) {
+	if !isThrottleError(err) || strings.TrimSpace(model) == "" {
+		r.recordFailure(name, latency, err)
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	state := r.ensureStateLocked(name)
+	state.Status = "error"
+	state.LastError = err.Error()
+	state.LatencyMS = latency.Milliseconds()
+	state.CheckedAt = time.Now().UTC()
+	r.markModelCooldownLocked(name, model, channelCooldownDurationFor(name))
 }
 
 // budgetApplies reports whether a channel falls under the rolling call budget.
@@ -440,6 +559,9 @@ func (r *Registry) PreferredChannelForModel(model string) (string, bool) {
 		state := r.states[strings.ToLower(strings.TrimSpace(id))]
 		if state == nil || state.OpenedUntil.IsZero() || now.After(state.OpenedUntil) {
 			if r.isChannelCoolingDown(id) {
+				continue
+			}
+			if r.isModelCoolingDown(id, modelKey) {
 				continue
 			}
 			if r.budgetExhausted(id) {
@@ -709,6 +831,10 @@ func (r *Registry) ChatCompletionStreamOnModel(ctx context.Context, model string
 			return stream, channel, nil
 		}
 		lastErr = err
+		// Record the failure here: the stream path never went through
+		// chatCompletionProvider, so a 429 on one key left no cooldown behind
+		// and every subsequent burst paid the same round trip on it again.
+		r.recordModelFailure(channel, model, 0, err)
 		// A failing credential must not terminate same-model stream failover.
 		// The shared cursor advances, so the next iteration tries another key.
 	}
@@ -902,7 +1028,7 @@ func (r *Registry) chatCompletionProvider(ctx context.Context, provider Provider
 			}
 		}
 		lastErr = err
-		r.recordFailure(name, latency, err)
+		r.recordModelFailure(name, req.Model, latency, err)
 		if attempt == attempts || ctx.Err() != nil || !shouldRetry(name) {
 			break
 		}
@@ -982,7 +1108,7 @@ func (r *Registry) recordFailure(name string, latency time.Duration, err error) 
 	if isThrottleError(err) {
 		state.Status = "error"
 		// Put the channel on cooldown so other instances skip it too.
-		r.markChannelCooldownLocked(name, channelCooldownDuration())
+		r.markChannelCooldownLocked(name, channelCooldownDurationFor(name))
 		return
 	}
 	state.FailureCount++
