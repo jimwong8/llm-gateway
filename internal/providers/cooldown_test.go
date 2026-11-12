@@ -120,7 +120,7 @@ func TestRecordModelFailureScopesThrottleToModel(t *testing.T) {
 	withEnv(t, "CHANNEL_COOLDOWN_SECONDS", "45")
 
 	r.recordModelFailure("sensenova-key-10", "glm-5.2", 10*time.Millisecond,
-		errors.New("upstream http 429: rate_limit"))
+		errors.New(`upstream http 429: {"error":{"message":"rps exhausted","code":8}}`))
 
 	if !r.isModelCoolingDown("sensenova-key-10", "glm-5.2") {
 		t.Fatal("429 should cool the (channel, model) pair")

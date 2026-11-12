@@ -411,6 +411,50 @@ func (r *Registry) markChannelCooldownLocked(name string, d time.Duration) {
 	}
 }
 
+// quotaExhaustedMarkers identify the 429s that mean "this account's pool is
+// empty for the rest of the window" rather than "you are going too fast".
+// SenseNova answers two very different bodies: `{"code":8,"message":"rps
+// exhausted"}` (quota) and `{"message":"inference exceeds tpm/rpm limit"}`
+// (transient). Treating the transient one as a 20 minute quota penalty is what
+// kept healthy keys parked while the pool was fine.
+var quotaExhaustedMarkers = []string{
+	"quota_exceeded",
+	"rps exhausted",
+	"\"code\": 8",
+	"\"code\":8",
+	"freeusagelimiterror",
+	"free usage limit",
+	"insufficient",
+	"credit",
+	"余额",
+	"积分不足",
+}
+
+// isQuotaExhaustedError reports whether a 429 body says the quota pool is empty.
+func isQuotaExhaustedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	for _, marker := range quotaExhaustedMarkers {
+		if strings.Contains(low, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// rateLimitCooldown is how long a transient rpm/tpm 429 parks a (channel, model)
+// pair. Short on purpose: the window rolls within seconds.
+func rateLimitCooldown() time.Duration {
+	if v := strings.TrimSpace(os.Getenv("CHANNEL_RATE_COOLDOWN_SECONDS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return time.Duration(n) * time.Second
+		}
+	}
+	return 60 * time.Second
+}
+
 // modelCooldownKey is the shared cooldown of one (channel, model) pair.
 //
 // A 429 is a per-model throttle, not a channel outage: SenseNova keeps a
@@ -480,8 +524,12 @@ func (r *Registry) isModelCoolingDown(channel, model string) bool {
 		ctx, cancel := context.WithTimeout(context.Background(), cooldownRedisTimeout)
 		n, err := r.redis.Exists(ctx, modelCooldownKey(channel, model)).Result()
 		cancel()
-		if err == nil && n > 0 {
-			return true
+		if err == nil {
+			// Redis is the authority while it answers: the in-process map only
+			// covers the window where Redis is unreachable. Without this an
+			// operator (or the revive cronjob) deleting the shared key would
+			// still be ignored by whichever instance had the pair in memory.
+			return n > 0
 		}
 	}
 	until, ok := r.modelCoolDowns[modelCooldownLocalKey(channel, model)]
@@ -502,7 +550,11 @@ func (r *Registry) recordModelFailure(name, model string, latency time.Duration,
 	state.LastError = err.Error()
 	state.LatencyMS = latency.Milliseconds()
 	state.CheckedAt = time.Now().UTC()
-	r.markModelCooldownLocked(name, model, channelCooldownDurationFor(name))
+	if isQuotaExhaustedError(err) {
+		r.markModelCooldownLocked(name, model, channelCooldownDurationFor(name))
+	} else {
+		r.markModelCooldownLocked(name, model, rateLimitCooldown())
+	}
 }
 
 // budgetApplies reports whether a channel falls under the rolling call budget.
