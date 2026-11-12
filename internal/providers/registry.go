@@ -1162,14 +1162,28 @@ func (r *Registry) recordSuccess(name string, latency time.Duration) {
 	state.LatencyMS = latency.Milliseconds()
 	state.CheckedAt = time.Now().UTC()
 	state.OpenedUntil = time.Time{}
-	// A success on this channel means the throttle cleared: drop the escalation
-	// for every model it serves so the next 429 starts again from the base
-	// cooldown instead of an inherited 2h penalty.
-	if len(r.modelCoolStreak) > 0 {
+	// A success on this channel means the throttle cleared: drop both the
+	// escalation and the cooldown for every model it serves, otherwise the pair
+	// stays "cooling" until the TTL expires right after it just answered, and
+	// the router keeps skipping a channel that is demonstrably working.
+	if len(r.modelCoolStreak) > 0 || len(r.modelCoolDowns) > 0 {
 		pfx := strings.ToLower(strings.TrimSpace(name)) + "|"
 		for k := range r.modelCoolStreak {
 			if strings.HasPrefix(k, pfx) {
 				delete(r.modelCoolStreak, k)
+			}
+		}
+		for k := range r.modelCoolDowns {
+			if !strings.HasPrefix(k, pfx) {
+				continue
+			}
+			delete(r.modelCoolDowns, k)
+			if r.redis != nil {
+				if model, ok := strings.CutPrefix(k, pfx); ok {
+					ctx, cancel := context.WithTimeout(context.Background(), cooldownRedisTimeout)
+					_ = r.redis.Del(ctx, modelCooldownKey(name, model)).Err()
+					cancel()
+				}
 			}
 		}
 	}
