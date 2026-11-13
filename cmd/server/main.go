@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/redis/go-redis/v9"
 	"llm-gateway/gateway/internal/admin"
 	"llm-gateway/gateway/internal/adminconfig"
 	"llm-gateway/gateway/internal/audit"
@@ -116,6 +117,9 @@ func main() {
 		}
 	}
 	modelRouter.SetDefaultModelPool(defaultPool)
+	// AUTO 选模型前先问一句"这个模型现在还有活渠道吗"(冷却/预算感知),
+	// 否则池里被限流的成员会一直被选中, 每个请求白等。
+	modelRouter.SetModelAvailabilityCheck(registry.ModelAvailable)
 	// AUTO pool is homogeneous 1M per product design; env may override.
 	if len(cfg.ModelContextWindows) == 0 {
 		windows := make(map[string]int, len(defaultPool))
@@ -179,9 +183,9 @@ func main() {
 						best[key] = s
 					}
 				}
-				scoreMap := map[string]struct{ Health, Latency float64 }{}
+				scoreMap := map[string]router.ModelScore{}
 				for _, s := range best {
-					scoreMap[strings.ToLower(strings.TrimSpace(s.Model))] = struct{ Health, Latency float64 }{Health: s.Health, Latency: s.Latency}
+					scoreMap[strings.ToLower(strings.TrimSpace(s.Model))] = router.ModelScore{Health: s.Health, Latency: s.Latency}
 				}
 				if len(scoreMap) > 0 {
 					modelRouter.SetModelScores(scoreMap)
@@ -206,6 +210,29 @@ func main() {
 	}
 	// Thompson Sampling exploration toggle (灰度用): ADAPTIVE_ROUTING_ENABLED=true 时
 	// AUTO 评分混入 Beta 后验采样，实现对新模型的探索与收敛。
+	if strings.EqualFold(os.Getenv("PREFIX_FAMILY_AFFINITY_ENABLED"), "true") {
+		modelRouter.SetPrefixFamilyAffinity(true)
+		// nginx round-robins 3 gateway processes; the in-memory pin map is
+		// per-process, so back it with Redis (HGET/HSET, 24h TTL) for
+		// cross-instance sticky routing.
+		if rdb := redis.NewClient(&redis.Options{Addr: cfg.RedisAddr}); rdb != nil {
+			ctxA := context.Background()
+			modelRouter.SetAffinityStore(
+				func(family string) (string, bool) {
+					ctx, cancel := context.WithTimeout(ctxA, 300*time.Millisecond)
+					defer cancel()
+					v, err := rdb.HGet(ctx, "llm:auto_affinity", family).Result()
+					return v, err == nil && v != ""
+				},
+				func(family, model string) {
+					ctx, cancel := context.WithTimeout(ctxA, 300*time.Millisecond)
+					defer cancel()
+					_ = rdb.HSet(ctx, "llm:auto_affinity", family, model).Err()
+					_ = rdb.Expire(ctx, "llm:auto_affinity", 24*time.Hour).Err()
+				})
+		}
+		slog.Info("prefix family affinity enabled: sticky AUTO routing active")
+	}
 	if strings.EqualFold(os.Getenv("ADAPTIVE_ROUTING_ENABLED"), "true") {
 		modelRouter.SetThompsonEnabled(true)
 		slog.Info("adaptive routing enabled: thompson sampling active in AUTO pool")
@@ -496,6 +523,12 @@ func main() {
 	srv := httpserver.New(cfg, registry, redisCache, modelRouter, auditStore, semanticCache, memoryStore, billingStore, limiter, adminStore, policyStore).
 		WithControlPlane(controlPlaneService, controlPlaneAudit, runtimePublisher, runtimeManager).
 		WithTenantKeys(tenantKeyStore)
+
+	// Council self-learning: periodic profile refresh from live traffic.
+	if learnerCtx, learnerCancel := context.WithCancel(context.Background()); true {
+		srv.StartCouncilLearner(learnerCtx)
+		defer learnerCancel()
+	}
 	if billingService != nil {
 		srv = srv.WithBillingService(billingService)
 	}

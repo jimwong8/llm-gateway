@@ -2,6 +2,7 @@ package providers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -282,6 +283,33 @@ func (r *Registry) ChannelForModelAt(model string, index int) (string, bool) {
 	return "", false
 }
 
+// ModelAvailable reports whether at least one registered channel for the model
+// is currently usable (not cooling, not over budget).
+//
+// AUTO picker used to score pool members purely by historical health, so a
+// model whose every channel was in a 20-minute quota cooldown kept winning the
+// pick and each request burned seconds discovering it was dead. The picker now
+// asks this first.
+func (r *Registry) ModelAvailable(model string) bool {
+	if r == nil {
+		return true
+	}
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	ids := r.channelModelIDs[strings.ToLower(model)]
+	for _, id := range ids {
+		if r.isChannelCoolingDown(id) || r.isModelCoolingDown(id, model) || r.budgetExhausted(id) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 // channelCooldownKey is the Redis key that holds the shared cooldown of a
 // channel.
 //
@@ -506,7 +534,11 @@ func (r *Registry) markModelCooldownLocked(channel, model string, d time.Duratio
 	}
 	local := modelCooldownLocalKey(channel, model)
 	r.modelCoolStreak[local]++
-	d = r.escalateModelCooldown(d, r.modelCoolStreak[local])
+	// 上游用 Retry-After 给了确切等待时间(可到 24h)时不要被 2h 升级上限压回,
+	// 否则免费层日额度会在 2h 后又被白试一次。
+	if d <= modelCooldownMaxBackoff {
+		d = r.escalateModelCooldown(d, r.modelCoolStreak[local])
+	}
 	r.modelCoolDowns[local] = time.Now().Add(d)
 	if r.redis != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), cooldownRedisTimeout)
@@ -550,11 +582,14 @@ func (r *Registry) recordModelFailure(name, model string, latency time.Duration,
 	state.LastError = err.Error()
 	state.LatencyMS = latency.Milliseconds()
 	state.CheckedAt = time.Now().UTC()
+	cool := rateLimitCooldown()
 	if isQuotaExhaustedError(err) {
-		r.markModelCooldownLocked(name, model, channelCooldownDurationFor(name))
-	} else {
-		r.markModelCooldownLocked(name, model, rateLimitCooldown())
+		cool = channelCooldownDurationFor(name)
 	}
+	// 上游明确给了 Retry-After 就按它冷却(上限 24h): 免费层日额度用完会返回
+	// "77892" 秒, 继续每 20 分钟试一次只是白烧请求。
+	cool = retryAfterRefined(err, cool)
+	r.markModelCooldownLocked(name, model, cool)
 }
 
 // budgetApplies reports whether a channel falls under the rolling call budget.
@@ -1444,4 +1479,25 @@ func (r *Registry) ChatCompletionWithFallback(ctx context.Context, chain []Fallb
 		lastErr = fmt.Errorf("all fallback providers failed")
 	}
 	return ChatCompletionResponse{}, result, lastErr
+}
+
+// retryAfterRefined 用上游的 Retry-After 覆盖估算冷却时间。
+// 只认比当前估算更长且不超过 24h 的值 —— 更短的值意味着对方希望我们
+// 很快重试，这跟"这个 (channel,model) 已不可用"的语义相反。
+const retryAfterMaxCool = 24 * time.Hour
+
+func retryAfterRefined(err error, base time.Duration) time.Duration {
+	type retryAfterer interface{ RetryAfter() time.Duration }
+	var ra retryAfterer
+	if !errors.As(err, &ra) {
+		return base
+	}
+	d := ra.RetryAfter()
+	if d <= 0 || d < base {
+		return base
+	}
+	if d > retryAfterMaxCool {
+		d = retryAfterMaxCool
+	}
+	return d
 }

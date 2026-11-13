@@ -102,6 +102,7 @@ type Router struct {
 	directModels       map[string]bool
 	metrics            map[string]HistoricalMetrics
 	healthCheck        func(provider string) bool
+	modelAvailable     func(model string) bool
 	contextWindows     map[string]int // declared/provider context window
 	safeContextWindows map[string]int // measured safe execution window
 	modelScores        map[string]ModelScore
@@ -344,6 +345,22 @@ func (r *Router) Decide(req providers.ChatCompletionRequest) Decision {
 			return Decision{RouteMode: "long_context_required", Reason: "no candidate model fits the requested context safety window"}
 		}
 		pool = filtered
+	}
+
+	// 剔除当前没有任何可用渠道的成员(全部在冷却/超额), 否则评分仍会把
+	// 一个 20 分钟前就被限流的模型选为第一名, 每个请求白等几十秒。
+	if r.modelAvailable != nil && len(pool) > 0 {
+		usable := make([]ModelProfile, 0, len(pool))
+		for _, item := range pool {
+			if r.modelAvailable(item.ID) {
+				usable = append(usable, item)
+			}
+		}
+		if len(usable) > 0 {
+			pool = usable
+		} else {
+			slog.Warn("all AUTO pool members are cooling; passing through unchanged", "count", len(pool))
+		}
 	}
 
 	// Sticky routing by prompt prefix (AUTO mode only, no explicit model).
@@ -921,6 +938,12 @@ func (r *Router) LoadHistoricalMetrics(metrics map[string]HistoricalMetrics) {
 }
 func (r *Router) SetProviderHealthChecker(check func(provider string) bool) {
 	r.healthCheck = check
+}
+
+// SetModelAvailabilityCheck wires the live "does this model still have a usable
+// channel" probe (cooldown/budget aware). nil disables filtering.
+func (r *Router) SetModelAvailabilityCheck(check func(model string) bool) {
+	r.modelAvailable = check
 }
 func (r *Router) SetAffinityStore(load func(family string) (string, bool), save func(family, model string)) {
 	r.affinityStore = load

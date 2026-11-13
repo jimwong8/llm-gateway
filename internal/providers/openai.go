@@ -109,7 +109,7 @@ func (p *OpenAIProvider) ChatCompletion(ctx context.Context, req ChatCompletionR
 	}
 
 	if resp.StatusCode >= 400 {
-		return ChatCompletionResponse{}, newUpstreamHTTPError(resp.StatusCode, strings.TrimSpace(string(raw)))
+		return ChatCompletionResponse{}, newUpstreamHTTPError(resp.StatusCode, strings.TrimSpace(string(raw)), parseRetryAfter(resp.Header.Get("Retry-After")))
 	}
 
 	var out ChatCompletionResponse
@@ -238,7 +238,7 @@ func (p *OpenAIProvider) ChatCompletionStream(ctx context.Context, req ChatCompl
 	if resp.StatusCode >= 400 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		resp.Body.Close()
-		return nil, newUpstreamHTTPError(resp.StatusCode, strings.TrimSpace(string(raw)))
+		return nil, newUpstreamHTTPError(resp.StatusCode, strings.TrimSpace(string(raw)), parseRetryAfter(resp.Header.Get("Retry-After")))
 	}
 	return resp.Body, nil
 }
@@ -367,7 +367,7 @@ func (p *OpenAIProvider) chatCompletionViaResponses(ctx context.Context, req Cha
 		return ChatCompletionResponse{}, fmt.Errorf("read provider response: %w", err)
 	}
 	if resp.StatusCode >= 400 {
-		return ChatCompletionResponse{}, newUpstreamHTTPError(resp.StatusCode, strings.TrimSpace(string(raw)))
+		return ChatCompletionResponse{}, newUpstreamHTTPError(resp.StatusCode, strings.TrimSpace(string(raw)), parseRetryAfter(resp.Header.Get("Retry-After")))
 	}
 	return responsesToChatResp(raw)
 }

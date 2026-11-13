@@ -47,6 +47,10 @@ type ChatCompletionRequest struct {
 	Messages             []ChatMessage  `json:"messages"`
 	Stream               bool           `json:"stream,omitempty"`
 	Tools                []ChatTool     `json:"tools,omitempty"`
+	// ToolChoice / ParallelToolCalls must reach the upstream verbatim: agents
+	// use tool_choice=required and per-call parallelism to force execution.
+	ToolChoice           any            `json:"tool_choice,omitempty"`
+	ParallelToolCalls    *bool          `json:"parallel_tool_calls,omitempty"`
 	ChatTemplateKwargs   map[string]any `json:"chat_template_kwargs,omitempty"`
 	RouteMode            string         `json:"route_mode,omitempty"`
 	RouteChannel         string         `json:"route_channel,omitempty"`
@@ -62,6 +66,7 @@ type ChatCompletionRequest struct {
 	ReasoningEffort      string         `json:"reasoning_effort,omitempty"`
 	ResponseFormat       map[string]any `json:"response_format,omitempty"`
 	Complexity           string         `json:"complexity,omitempty"`
+	Tags []string `json:"tags,omitempty"`
 	ComplexityConfidence float64        `json:"complexity_confidence,omitempty"`
 }
 
@@ -86,10 +91,12 @@ type ChatCompletionResponse struct {
 	Choices []struct {
 		Index   int `json:"index"`
 		Message struct {
-			Role             string `json:"role"`
-			Content          string `json:"content"`
-			Reasoning        string `json:"reasoning,omitempty"`
-			ReasoningContent string `json:"reasoning_content,omitempty"`
+			Role             string         `json:"role"`
+			Content          string         `json:"content"`
+			Reasoning        string         `json:"reasoning,omitempty"`
+			ReasoningContent string         `json:"reasoning_content,omitempty"`
+			ToolCallID       string         `json:"tool_call_id,omitempty"`
+			ToolCalls        []ChatToolCall `json:"tool_calls,omitempty"`
 		} `json:"message"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`

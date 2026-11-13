@@ -28,6 +28,9 @@ func ValidateResponse(model string, resp *ChatCompletionResponse) error {
 		return &StreamTruncatedError{Model: model}
 	}
 	for _, choice := range resp.Choices {
+		if choice.FinishReason == "length" {
+			return nil
+		}
 		if choice.Message.Content != "" || choice.FinishReason != "" {
 			return nil
 		}

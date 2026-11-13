@@ -151,10 +151,12 @@ func (p *AnthropicProvider) ChatCompletion(ctx context.Context, req ChatCompleti
 	var choice struct {
 		Index   int `json:"index"`
 		Message struct {
-			Role             string `json:"role"`
-			Content          string `json:"content"`
-			Reasoning        string `json:"reasoning,omitempty"`
-			ReasoningContent string `json:"reasoning_content,omitempty"`
+			Role             string         `json:"role"`
+			Content          string         `json:"content"`
+			Reasoning        string         `json:"reasoning,omitempty"`
+			ReasoningContent string         `json:"reasoning_content,omitempty"`
+			ToolCallID       string         `json:"tool_call_id,omitempty"`
+			ToolCalls        []ChatToolCall `json:"tool_calls,omitempty"`
 		} `json:"message"`
 		FinishReason string `json:"finish_reason"`
 	}
@@ -171,10 +173,12 @@ func (p *AnthropicProvider) ChatCompletion(ctx context.Context, req ChatCompleti
 		Choices: []struct {
 			Index   int `json:"index"`
 			Message struct {
-				Role             string `json:"role"`
-				Content          string `json:"content"`
-				Reasoning        string `json:"reasoning,omitempty"`
-				ReasoningContent string `json:"reasoning_content,omitempty"`
+				Role             string         `json:"role"`
+				Content          string         `json:"content"`
+				Reasoning        string         `json:"reasoning,omitempty"`
+				ReasoningContent string         `json:"reasoning_content,omitempty"`
+				ToolCallID       string         `json:"tool_call_id,omitempty"`
+				ToolCalls        []ChatToolCall `json:"tool_calls,omitempty"`
 			} `json:"message"`
 			FinishReason string `json:"finish_reason"`
 		}{choice},
