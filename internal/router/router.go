@@ -381,6 +381,13 @@ func (r *Router) Decide(req providers.ChatCompletionRequest) Decision {
 		if pinned != "" && len(r.defaultPool) > 0 && !r.defaultPool[strings.ToLower(strings.TrimSpace(pinned))] {
 			pinned = ""
 		}
+		// 粘性 pin 还要看"这个模型现在还有活渠道吗": longcat 这类按小时记额度的
+		// 成员被 pin 住后, 桶一空就每个请求都 429, 客户端直接看到 rate limit
+		// 并降级到别的模型。pin 到没有可用渠道的模型没有意义。
+		if pinned != "" && r.modelAvailable != nil && !r.modelAvailable(strings.TrimSpace(pinned)) {
+			slog.Info("prefix affinity pin skipped: model has no usable channel", "model", pinned)
+			pinned = ""
+		}
 		if pinned != "" {
 			if prof := r.lookup(pinned); prof.Provider != "" {
 				decision := Decision{Model: prof.ID, Provider: prof.Provider, Task: task, RouteMode: "prefix_affinity", Reason: "prefix_family pinned to previous model", Scores: []CandidateScore{{Model: prof.ID, Provider: prof.Provider, Task: prof.Task, TotalScore: 1.0, Reason: "sticky prefix"}}}
