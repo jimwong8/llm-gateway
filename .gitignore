@@ -1,7 +1,7 @@
 node_modules/
 bin/
 dist/
-server
+/server
 inheritance_promotion
 .sisyphus/
 .tmp*
