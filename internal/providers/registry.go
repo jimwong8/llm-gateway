@@ -1172,6 +1172,7 @@ func (r *Registry) chatCompletionProvider(ctx context.Context, provider Provider
 	if attempts < 1 {
 		attempts = 1
 	}
+	budgetBumped := false
 	var lastErr error
 	for attempt := 1; attempt <= attempts; attempt++ {
 		started := time.Now()
@@ -1180,6 +1181,16 @@ func (r *Registry) chatCompletionProvider(ctx context.Context, provider Provider
 		if err == nil {
 			if responseIsEmptyOrTruncated(resp) {
 				err = fmt.Errorf("empty or truncated provider response")
+			} else if !budgetBumped && reasoningBudgetExhausted(resp) && bumpReasoningBudget(&req) {
+				// Reasoning models (e.g. nex-n2.6) can spend the whole output
+				// budget on reasoning tokens and return content="". The body is
+				// valid JSON but carries no answer, so probes score the model as
+				// broken. Retry once with a larger budget instead.
+				budgetBumped = true
+				slog.Info("reasoning budget exhausted, retrying with larger max_tokens",
+					"provider", name, "model", req.Model, "max_tokens", req.MaxTokens)
+				attempt-- // the budget bump must not consume a failure attempt
+				continue
 			} else {
 				r.recordSuccess(name, latency)
 				return resp, nil
@@ -1199,6 +1210,59 @@ func (r *Registry) chatCompletionProvider(ctx context.Context, provider Provider
 		lastErr = fmt.Errorf("provider request failed: %s", name)
 	}
 	return ChatCompletionResponse{}, lastErr
+}
+
+const (
+	// reasoningRetryMinBudget is the floor used when a reasoning model burned its
+	// whole output budget on reasoning: 128 tokens is enough for most models to
+	// emit a short answer.
+	reasoningRetryMinBudget = 128
+	// reasoningRetryMaxBudget caps the automatic bump so a misdetected response
+	// cannot turn a cheap call into an expensive one.
+	reasoningRetryMaxBudget = 32768
+)
+
+// reasoningBudgetExhausted reports a response whose entire output budget went to
+// reasoning tokens: finish_reason=length, empty content, no tool calls and a
+// non-empty reasoning block. Callers see such a body as an empty answer.
+func reasoningBudgetExhausted(resp ChatCompletionResponse) bool {
+	if len(resp.Choices) == 0 {
+		return false
+	}
+	choice := resp.Choices[0]
+	if len(choice.Message.ToolCalls) > 0 {
+		return false
+	}
+	if strings.TrimSpace(choice.Message.Content) != "" {
+		return false
+	}
+	if choice.FinishReason != "length" {
+		return false
+	}
+	hasReasoning := strings.TrimSpace(choice.Message.Reasoning) != "" ||
+		strings.TrimSpace(choice.Message.ReasoningContent) != ""
+	return hasReasoning
+}
+
+// bumpReasoningBudget raises req.MaxTokens for one retry. It reports false when
+// the request carries no explicit budget (the upstream default already applies)
+// or the budget is already at the ceiling.
+func bumpReasoningBudget(req *ChatCompletionRequest) bool {
+	if req == nil || req.MaxTokens <= 0 {
+		return false
+	}
+	next := req.MaxTokens * 2
+	if next < reasoningRetryMinBudget {
+		next = reasoningRetryMinBudget
+	}
+	if next > reasoningRetryMaxBudget {
+		next = reasoningRetryMaxBudget
+	}
+	if next <= req.MaxTokens {
+		return false
+	}
+	req.MaxTokens = next
+	return true
 }
 
 func responseIsEmptyOrTruncated(resp ChatCompletionResponse) bool {
