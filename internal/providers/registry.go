@@ -1461,7 +1461,17 @@ func (r *Registry) ChatCompletionWithFallback(ctx context.Context, chain []Fallb
 				return resp, result, nil
 			}
 			lastErr = err
-			r.recordFailure(name, latency, err)
+			// [fix-2026-11-16] 必须带 model 上报失败。
+			// 原来这里调 recordFailure(name, ...) 不带 model，于是限流类错误
+			// (429 / FreeUsageLimitError) 落进 recordFailure 的 throttle 分支，
+			// 那个分支直接 markChannelCooldownLocked 把**整条 channel** 停掉。
+			// 实测后果：一个免费模型(deepseek-v4.1-flash-free)额度耗尽，把
+			// opencode-go-cli 通道整体冷却，同通道的付费模型 claude-haiku-5-5
+			// 7 天成功率被拖到 12.3%(814 次请求 714 次失败)，日志里全是
+			// "provider circuit open: opencode-go-cli until ..." 每 10 分钟续期。
+			// recordModelFailure 会把限流派错误降到 (channel, model) 粒度的冷却，
+			// 不影响同通道的其它模型。
+			r.recordModelFailure(name, route.Model, latency, err)
 			if attempt == attempts || ctx.Err() != nil || !shouldRetry(name) {
 				break
 			}
