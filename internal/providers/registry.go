@@ -1003,6 +1003,9 @@ func (r *Registry) ChatCompletionStreamOnModel(ctx context.Context, model string
 }
 
 func (r *Registry) ChatCompletionStreamOnChannel(ctx context.Context, channelID string, req ChatCompletionRequest) (io.ReadCloser, error) {
+	// A stream cannot be retried after deltas went out, so a reasoning model
+	// with a tiny max_tokens would hand the client a reasoning-only answer.
+	applyMinOutputBudget(&req)
 	provider := r.ResolveChannel(channelID)
 	if provider == nil {
 		return nil, fmt.Errorf("channel provider not found: %s", channelID)
@@ -1163,6 +1166,7 @@ func (r *Registry) ChatCompletion(ctx context.Context, providerName string, req 
 }
 
 func (r *Registry) chatCompletionProvider(ctx context.Context, provider Provider, req ChatCompletionRequest) (ChatCompletionResponse, error) {
+	applyMinOutputBudget(&req)
 	name := strings.ToLower(strings.TrimSpace(provider.Name()))
 	if err := r.beforeCall(name); err != nil {
 		return ChatCompletionResponse{}, err

@@ -75,7 +75,12 @@ type Ability struct {
 	Priority       int      `json:"priority"`
 }
 
-const autoContextWindow = 1_048_576
+// autoContextWindow is the smallest declared window that may join AUTO.
+// 1,000,000 (not 1,048,576) is the boundary vendors actually advertise as "1M":
+// deepseek-v4.1-flash, glm-5.3-flash and deepseek-v4-pro all declare 1_000_000,
+// and the old 1_048_576 test silently dropped them from every AUTO decision,
+// leaving the pool with only the free/longcat members.
+const autoContextWindow = 1_000_000
 
 // autoSmallModels: verified small-window free models allowed into AUTO for
 // short requests only (contextbudget.Fits still gates by real window).

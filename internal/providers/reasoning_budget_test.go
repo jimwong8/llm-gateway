@@ -92,11 +92,14 @@ func TestChatCompletionRetriesOnceWithLargerBudget(t *testing.T) {
 	if len(p.requests) != 2 {
 		t.Fatalf("provider called %d times, want 2 (one retry after the budget bump)", len(p.requests))
 	}
-	if p.requests[0].MaxTokens != 16 {
-		t.Fatalf("first call max_tokens = %d, want 16", p.requests[0].MaxTokens)
+	// The pre-flight floor already raised 16 to the minimum budget, so the retry
+	// doubles that floor instead of the caller-supplied 16.
+	if p.requests[0].MaxTokens != defaultReasoningBudgetFloor {
+		t.Fatalf("first call max_tokens = %d, want pre-flight floor %d",
+			p.requests[0].MaxTokens, defaultReasoningBudgetFloor)
 	}
-	if p.requests[1].MaxTokens != reasoningRetryMinBudget {
-		t.Fatalf("retry max_tokens = %d, want floor %d", p.requests[1].MaxTokens, reasoningRetryMinBudget)
+	if p.requests[1].MaxTokens != defaultReasoningBudgetFloor*2 {
+		t.Fatalf("retry max_tokens = %d, want %d", p.requests[1].MaxTokens, defaultReasoningBudgetFloor*2)
 	}
 	if got := resp.Choices[0].Message.Content; got != "我是 Nex，由 Nex-AGI 开发" {
 		t.Fatalf("content = %q, want the retried answer", got)
