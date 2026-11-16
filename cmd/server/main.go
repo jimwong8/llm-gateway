@@ -105,6 +105,23 @@ func main() {
 		fallback = openaiProvider
 	}
 
+	// [2026-11-16] DEFAULT_PROVIDER 必须是 openai。
+	// ChatCompletion 里只有 providerName=="openai" 才会去查 channel：
+	//     if strings.EqualFold(providerName, "openai") {
+	//         if cp := r.providerForModel(req.Model); cp != nil { provider = cp }
+	//     }
+	// 所以 DEFAULT_PROVIDER 一旦被设成别的值，所有**未注册进模型池**的模型
+	// 都会 fallback 到这个内置 provider，绕过 channel 解析，直接打
+	// ANTHROPIC_BASE_URL(默认 api.anthropic.com，且通常没有 key) => 403 =>
+	// channel 级熔断。实测 .env 里写成 anthropic 导致 deepseek-v4-flash
+	// 131 次请求全部 403 "Request not allowed"、gpt-6.1-sol 与
+	// opencode-zen/mimo-v2.5-free 全部报 "provider circuit open: anthropic"。
+	if !strings.EqualFold(cfg.DefaultProvider, "openai") {
+		slog.Warn("DEFAULT_PROVIDER is not 'openai': models without a registered channel "+
+			"will bypass channel resolution and hit the built-in provider directly",
+			"default_provider", cfg.DefaultProvider,
+			"consequence", "expect 403/circuit-open for any model outside DEFAULT_MODEL_POOL")
+	}
 	registry := providers.NewRegistry(cfg, fallback, defaultMock, codeMock, analysisMock, failMock, openaiProvider, xstxProvider, anthropicProvider)
 	redisCache := cache.NewRedis(cfg.RedisAddr, time.Duration(cfg.L1CacheTTLSeconds)*time.Second)
 	modelRouter := router.New(cfg.DefaultProvider, cfg.DefaultModel)
