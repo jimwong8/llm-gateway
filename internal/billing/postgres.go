@@ -25,6 +25,7 @@ type UsageEvent struct {
 	RouteMode        string
 	RouteProvider    string
 	RouteModel       string
+	RouteChannel     string
 	FallbackUsed     bool
 	LatencyMs        int
 	Success          bool
@@ -198,12 +199,12 @@ func (s *Store) Insert(ctx context.Context, e UsageEvent) error {
 INSERT INTO usage_events (
 	tenant_id, user_id, request_id, model, provider,
 	prompt_tokens, completion_tokens, total_tokens, estimated_cost,
-	cache_status, cache_layer, route_mode, route_provider, route_model,
+	cache_status, cache_layer, route_mode, route_provider, route_model, route_channel,
 	fallback_used, latency_ms, success, error_type, error_message,
 	cached_tokens, cache_write_tokens, prefix_family, cache_miss_reason
 )
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
-`, e.TenantID, e.UserID, e.RequestID, e.Model, e.Provider, e.PromptTokens, e.CompletionTokens, e.TotalTokens, e.EstimatedCost, cacheStatus, cacheLayer, routeMode, e.RouteProvider, e.RouteModel, e.FallbackUsed, e.LatencyMs, e.Success, e.ErrorType, e.ErrorMessage, e.CachedTokens, e.CacheWriteTokens, e.PrefixFamily, e.CacheMissReason)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)
+`, e.TenantID, e.UserID, e.RequestID, e.Model, e.Provider, e.PromptTokens, e.CompletionTokens, e.TotalTokens, e.EstimatedCost, cacheStatus, cacheLayer, routeMode, e.RouteProvider, e.RouteModel, e.RouteChannel, e.FallbackUsed, e.LatencyMs, e.Success, e.ErrorType, e.ErrorMessage, e.CachedTokens, e.CacheWriteTokens, e.PrefixFamily, e.CacheMissReason)
 	return err
 }
 
@@ -322,17 +323,62 @@ type ModelUsageStat struct {
 	Requests     int64
 	SuccessRate  float64
 	AvgLatencyMS float64
+	AvgCost      float64 // avg estimated_cost per request (0 = unknown)
 }
 
 // ModelUsageStats returns per-model aggregates over the last `days` days
 // (models with fewer than 3 requests are excluded as noise).
+// RecentModelUsageStats scores the most recent `perModel` events per ROUTED
+// model. A recovered model must not carry a week of historical failures, and
+// upstream snapshot ids (e.g. nex-n2.6-2026-11-05) must not steal the credits
+// of requests that the caller and the router both called nex-n2.6.
+func (s *Store) RecentModelUsageStats(ctx context.Context, days, perModel int) (map[string]ModelUsageStat, error) {
+	query := `
+WITH ranked AS (
+	SELECT
+		COALESCE(NULLIF(route_model, ''), model) AS routed_model,
+		success, latency_ms, estimated_cost,
+		ROW_NUMBER() OVER (
+			PARTITION BY COALESCE(NULLIF(route_model, ''), model)
+			ORDER BY created_at DESC
+		) AS rn
+	FROM usage_events
+	WHERE created_at > now() - ($1 || ' days')::interval
+)
+SELECT
+	routed_model,
+	COUNT(*),
+	COUNT(*) FILTER (WHERE success)::float / GREATEST(COUNT(*), 1),
+	COALESCE(AVG(latency_ms), 0),
+	COALESCE(AVG(estimated_cost), 0)
+FROM ranked
+WHERE rn <= $2
+GROUP BY routed_model
+HAVING COUNT(*) >= 3`
+	rows, err := s.db.QueryContext(ctx, query, days, perModel)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]ModelUsageStat{}
+	for rows.Next() {
+		var st ModelUsageStat
+		if err := rows.Scan(&st.Model, &st.Requests, &st.SuccessRate, &st.AvgLatencyMS, &st.AvgCost); err != nil {
+			return nil, err
+		}
+		out[st.Model] = st
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) ModelUsageStats(ctx context.Context, days int) (map[string]ModelUsageStat, error) {
 	query := `
 SELECT
 	COALESCE(model, 'unknown'),
 	COUNT(*),
 	COUNT(*) FILTER (WHERE success)::float / GREATEST(COUNT(*), 1),
-	COALESCE(AVG(latency_ms), 0)
+	COALESCE(AVG(latency_ms), 0),
+	COALESCE(AVG(estimated_cost), 0)
 FROM usage_events
 WHERE created_at > now() - ($1 || ' days')::interval
 GROUP BY model
@@ -345,7 +391,7 @@ HAVING COUNT(*) >= 3`
 	out := map[string]ModelUsageStat{}
 	for rows.Next() {
 		var st ModelUsageStat
-		if err := rows.Scan(&st.Model, &st.Requests, &st.SuccessRate, &st.AvgLatencyMS); err != nil {
+		if err := rows.Scan(&st.Model, &st.Requests, &st.SuccessRate, &st.AvgLatencyMS, &st.AvgCost); err != nil {
 			return nil, err
 		}
 		out[st.Model] = st

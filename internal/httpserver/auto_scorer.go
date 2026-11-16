@@ -33,12 +33,20 @@ type AutoScore struct {
 	Model        string    `json:"model"`
 	Health       float64   `json:"health"`
 	Latency      float64   `json:"latency"`
+	CostScore    float64   `json:"cost_score"`
+	Capability   float64   `json:"capability"`
+	AvgCostUSD   float64   `json:"avg_cost_usd"`
 	SuccessRate  float64   `json:"success_rate"`
 	AvgLatencyMS float64   `json:"avg_latency_ms"`
 	Requests     int64     `json:"requests"`
 	UpdatedAt    time.Time `json:"updated_at"`
 	Source       string    `json:"source"`
 }
+
+// costScoreCeilingUSD is the per-request cost treated as "fully expensive"
+// (cost_score 0). $0.02/request is a generous ceiling for this pool; anything
+// cheaper scores proportionally higher. Adjust here if pool economics change.
+const costScoreCeilingUSD = 0.02
 
 func newAutoScorer(store usageStatsStore, rt *router.Router, interval time.Duration) *autoScorer {
 	return &autoScorer{
@@ -77,12 +85,27 @@ func (a *autoScorer) refresh() {
 	if a.store == nil || a.router == nil {
 		return
 	}
-	stats, err := a.store.ModelUsageStats(context.Background(), 7)
+	ctx := context.Background()
+	stats, err := a.store.ModelUsageStats(ctx, 7)
 	if err != nil {
 		return
 	}
+	// Prefer the last 20 routed events (recent health, not a week of stale
+	// failures) when the store supports it.
+	// Models whose upstream answers under a dated snapshot id otherwise never
+	// accumulate successes under the id the pool actually routes to.
+	type recentUsageStore interface {
+		RecentModelUsageStats(ctx context.Context, days, perModel int) (map[string]billing.ModelUsageStat, error)
+	}
+	if rs, ok := a.store.(recentUsageStore); ok {
+		if recent, e := rs.RecentModelUsageStats(ctx, 7, 20); e == nil {
+			stats = recent
+		} else {
+			slog.Warn("recent usage stats unavailable, falling back to 7d aggregate", "err", e)
+		}
+	}
 	a.mu.Lock()
-	scoreMap := make(map[string]struct{ Health, Latency float64 })
+	scoreMap := make(map[string]router.ModelScore)
 	for model, u := range stats {
 		health := u.SuccessRate
 		if health < 0.05 {
@@ -95,18 +118,33 @@ func (a *autoScorer) refresh() {
 		if lat > 1.0 {
 			lat = 1.0
 		}
+		// Cost efficiency from real avg cost/request: 1 - cost/ceiling,
+		// floored at 0.05. A zero cost (unknown) leaves CostScore 0 so
+		// scoreCandidates falls back to the static cost_score.
+		costScore := 0.0
+		if u.AvgCost > 0 {
+			costScore = 1.0 - u.AvgCost/costScoreCeilingUSD
+			if costScore < 0.05 {
+				costScore = 0.05
+			}
+			if costScore > 1.0 {
+				costScore = 1.0
+			}
+		}
 		key := strings.ToLower(strings.TrimSpace(model))
 		a.scores[key] = AutoScore{
 			Model:        model,
 			Health:       health,
 			Latency:      lat,
+			CostScore:    costScore,
+			AvgCostUSD:   u.AvgCost,
 			SuccessRate:  u.SuccessRate,
 			AvgLatencyMS: u.AvgLatencyMS,
 			Requests:     u.Requests,
 			UpdatedAt:    time.Now(),
 			Source:       "usage_events",
 		}
-		scoreMap[key] = struct{ Health, Latency float64 }{Health: health, Latency: lat}
+		scoreMap[key] = router.ModelScore{Health: health, Latency: lat, CostScore: costScore}
 	}
 	a.mu.Unlock()
 	if len(scoreMap) > 0 {
