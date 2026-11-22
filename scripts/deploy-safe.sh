@@ -42,6 +42,27 @@ info()  { printf '\033[36m=> %s\033[0m\n' "$*"; }
 
 cd "$PROJ"
 
+# --- 0. mutual exclusion -----------------------------------------------------
+# Two agent sessions worked this gateway concurrently on 2026-11-22: the binary
+# was swapped four times in 40 minutes, .env was rewritten underneath the other
+# session, and the rolling restarts killed an in-flight council run (a run of
+# 502s that looked like a council defect but was somebody else's restart).
+# A deploy is machine-global, so serialise it: a second deploy must fail fast
+# rather than interleave.
+DEPLOY_LOCK=/tmp/llm-gateway-deploy.lock
+exec 9>"$DEPLOY_LOCK"
+if ! flock -n 9; then
+    red "another deploy holds $DEPLOY_LOCK — refusing to run concurrently."
+    red "wait for it to finish, or check 'fuser $DEPLOY_LOCK'."
+    exit 1
+fi
+
+# .env is read by the units at start. Snapshot it: if another session rewrites
+# it while we build, the binary we are about to ship was never tested against
+# the config it will run with.
+ENV_SUM_BEFORE=$(md5sum "$PROJ/.env" 2>/dev/null | cut -d' ' -f1)
+info "config snapshot: .env md5 ${ENV_SUM_BEFORE:0:12}"
+
 # --- 1. build ---------------------------------------------------------------
 info "building $ENTRY"
 rm -f "$BUILD_OUT"
@@ -82,6 +103,15 @@ fi
 if [[ ! -x "$DEPLOYER" ]]; then
     red "canonical deployer $DEPLOYER is missing."
     red "Do NOT hand-roll stop/cp/start — use $DEPLOYER, or restore it first."
+    rm -f "$BUILD_OUT"
+    exit 1
+fi
+ENV_SUM_AFTER=$(md5sum "$PROJ/.env" 2>/dev/null | cut -d' ' -f1)
+if [[ "$ENV_SUM_BEFORE" != "$ENV_SUM_AFTER" ]]; then
+    red "REFUSING TO DEPLOY — .env changed while building."
+    red "  before: ${ENV_SUM_BEFORE:0:12}  after: ${ENV_SUM_AFTER:0:12}"
+    red "  Another session is editing the config. Re-run once it is settled so"
+    red "  the binary ships against the config it will actually run with."
     rm -f "$BUILD_OUT"
     exit 1
 fi
