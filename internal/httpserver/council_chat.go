@@ -374,6 +374,40 @@ func councilCandidateUsable(text string, finishReason string) bool {
 	return strings.TrimSpace(text) != ""
 }
 
+// councilModelBehaviourErrors are the failure labels the council ITSELF assigns
+// when the model did answer but the answer was unusable. They are the only
+// failures that say something about the model.
+var councilModelBehaviourErrors = map[string]bool{
+	"empty content":                    true,
+	"truncated (finish_reason=length)": true,
+	"answered from reasoning only":     true,
+}
+
+// councilFailureChargeable reports whether a candidate's failure is evidence
+// about the MODEL rather than about the transport.
+//
+// councilScore() returns 0.05 — the selection floor — for any model whose
+// council success rate falls below 0.5, so folding a rate gate, a circuit
+// breaker or an upstream deadline into the learned profile would permanently
+// exile a model that never got a fair run. Measured 2026-11-22: an
+// openai-provider circuit left three of four council candidates failing with
+// "channel rate gate: no available channel", and all three were charged as
+// quality failures.
+//
+// Classification is deliberately INVERTED from substring matching on the error
+// text (2026-11-22 review): upstream wording changes ("HTTP 429" vs "status
+// 429" vs "429 Too Many Requests") would silently re-enable the mischarge, and
+// a broad marker like "overloaded" can appear in non-transport contexts. We
+// charge only what we can attribute — the council's own three labels. An
+// unrecognised failure is treated as transport, the conservative direction:
+// the global SuccessRate from usage_events still records real model failures.
+func councilFailureChargeable(a councilAnswer) bool {
+	if strings.TrimSpace(a.Content) != "" {
+		return true // it produced an answer: a real quality sample
+	}
+	return councilModelBehaviourErrors[strings.TrimSpace(a.Error)]
+}
+
 const councilRequestTimeout = 600 * time.Second
 
 // The candidates are INPUT to the synthesizer, not the answer. At 2500+ chars
@@ -982,7 +1016,9 @@ func (s *Server) chatCompletionsCouncil(w http.ResponseWriter, r *http.Request, 
 			}
 			// Self-learning: fold this candidate's real outcome back into the
 			// learned profile so the next selection reflects what actually works.
-			if s.councilLearner != nil {
+			// Transport failures are skipped: they say nothing about the model
+			// and councilScore() would otherwise floor it at 0.05 for good.
+			if s.councilLearner != nil && councilFailureChargeable(answers[i]) {
 				s.councilLearner.observe(model, taskBucket, strings.TrimSpace(answers[i].Content) != "", time.Since(t0).Milliseconds(), 0)
 			}
 		}(i, m)
