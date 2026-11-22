@@ -241,3 +241,15 @@ func clearEnv(t *testing.T, keys []string) {
 		os.Unsetenv(key)
 	}
 }
+
+// The triage prompt threshold must stay at the measured value. It sat at 500
+// in this default long after council_chat.go lowered its own constant to 20,
+// so every request under 500 characters was answered by a single model and the
+// council never ran (measured 2026-11-22: 43-char prompts went to triage).
+func TestCouncilTriageMaxPromptDefault(t *testing.T) {
+	clearEnv(t, allConfigKeys)
+	cfg := Load()
+	if cfg.CouncilTriageMaxPrompt != 20 {
+		t.Fatalf("CouncilTriageMaxPrompt default = %d, want 20 (500 silently disabled the council)", cfg.CouncilTriageMaxPrompt)
+	}
+}
