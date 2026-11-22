@@ -679,7 +679,11 @@ const councilSynthMinTokens = 1200
 // budget is much longer (to carry 1M-token inputs), so a candidate that hangs
 // on a stalled upstream must not hold the whole fan-out hostage. Measured
 // healthy candidates answer 1M-token inputs in under 70s.
-const councilCandidateTimeoutDefault = 120 * time.Second
+// 120s 低于实测需求: 9KB 评审负载下 hy4-flash-free 直连要 151s,
+// beam-free 12s。默认值太低会让 .env 丢了 COUNCIL_CANDIDATE_TIMEOUT_SEC
+// 键时静默退回一个必然杀死慢推理候选的窗口（2026-11-22 实测 45s 时
+// 四个候选全部在整点 context deadline exceeded → 502）。
+const councilCandidateTimeoutDefault = 300 * time.Second
 
 func councilCandidateTimeout() time.Duration {
 	return councilTimeoutFromEnv("COUNCIL_CANDIDATE_TIMEOUT_SEC", councilCandidateTimeoutDefault, 10, 600)
