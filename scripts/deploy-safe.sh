@@ -99,6 +99,29 @@ if [[ "${1:-}" == "--build-only" ]]; then
     exit 0
 fi
 
+# --- 2b. 认领整机变更权 ------------------------------------------------------
+# flock 只挡"两个部署同时跑"；这里挡的是"A 在改 .env / 手动重启时 B 部署"。
+# 2026-11-22 的实际事故就是这样：两个会话并行，二进制 40 分钟换了 4 次手。
+LEASE=/usr/local/sbin/gw-lease
+LEASE_WATCH=""
+if [[ -x "$LEASE" ]]; then
+    if ! "$LEASE" acquire --ttl 3600 \
+            --purpose "deploy $(hostname -s) $(date '+%F %H:%M')"; then
+        red "未取得网关变更租约 —— 有别的会话正在改这台机器，停手。"
+        rm -f "$BUILD_OUT"
+        exit 3
+    fi
+    # 构建+滚动替换可能很久，持续续租，避免自己把自己锁在门外
+    ( while :; do sleep 120; "$LEASE" extend --ttl 3600 >/dev/null 2>&1 || break; done ) &
+    LEASE_WATCH=$!
+    release_lease(){
+        [[ -n "${LEASE_WATCH:-}" ]] && kill "$LEASE_WATCH" 2>/dev/null
+        [[ -x "${LEASE:-}" ]] && "$LEASE" release >/dev/null 2>&1
+        return 0
+    }
+    trap release_lease EXIT
+fi
+
 # --- 3. deploy via the canonical rolling swap --------------------------------
 if [[ ! -x "$DEPLOYER" ]]; then
     red "canonical deployer $DEPLOYER is missing."
