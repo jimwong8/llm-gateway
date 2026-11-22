@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# =============================================================================
+# LLM Gateway — build + deploy + verify with an entrypoint guard.
+#
+# PURPOSE
+#   A build made from the wrong Go entrypoint produces a byte-plausible binary
+#   that passes every size/md5 check and then fails SILENTLY at runtime:
+#   the legacy entry registers no channels, so routing resolves channel=""
+#   and falls through to the mock fallback provider (whose providerName comes
+#   from DEFAULT_PROVIDER, so the stub text misleadingly says "provider=anthropic").
+#   Every model — including AUTO and council — then returns a stub while HTTP
+#   status, /health and mock_mode=false all still look healthy.
+#
+#   This script refuses to deploy such an artifact, and verifies behaviour
+#   (not just strings) after the swap.
+#
+# USAGE
+#   ./deploy-safe.sh                 # build + deploy + verify
+#   ./deploy-safe.sh --build-only    # build + gate the artifact, deploy nothing
+#
+# DEPENDS ON
+#   /usr/local/sbin/llm-gateway-deploy  — the canonical rolling swap (atomic mv,
+#   per-step health gate, trap-based rollback on abort). This script does NOT
+#   hand-roll stop/cp/start: an interrupted hand-rolled deploy is exactly how
+#   production went down previously. If that tool is missing, this script stops
+#   rather than improvising a stop-all -> cp -> start-all sequence.
+# =============================================================================
+set -euo pipefail
+
+PROJ=/home/jimwong/projects/llm-gateway
+BIN="$PROJ/llm-gateway"
+BUILD_OUT="${TMPDIR:-/home/jimwong}/llm-gateway.build.$$"
+ENTRY=./cmd/server          # the ONLY allowed entrypoint
+DEPLOYER=/usr/local/sbin/llm-gateway-deploy
+GATEWAY=http://10.100.1.17:8085
+
+red()   { printf '\033[31m%s\033[0m\n' "$*"; }
+green() { printf '\033[32m%s\033[0m\n' "$*"; }
+truncate_str(){ local s="$1"; printf '%s' "${s//$"\n"/ }"; }
+yellow(){ printf '\033[33m%s\033[0m\n' "$*"; }
+info()  { printf '\033[36m=> %s\033[0m\n' "$*"; }
+
+cd "$PROJ"
+
+# --- 1. build ---------------------------------------------------------------
+info "building $ENTRY"
+rm -f "$BUILD_OUT"
+go build -buildvcs=false -o "$BUILD_OUT" "$ENTRY"
+[[ -x "$BUILD_OUT" ]] || { red "build failed"; exit 1; }
+
+# --- 2. gate the artifact on its feature strings ----------------------------
+# NEVER write `strings "$f" | grep -qF s` under `set -o pipefail`: grep -q exits
+# on first match, strings dies with SIGPIPE (141), the pipeline reports failure,
+# and a GOOD binary is reported as missing the very string being checked.
+# Capture first, then match.
+info "gating artifact on channel-registration feature strings..."
+STRINGS_OUT=$(strings "$BUILD_OUT" 2>/dev/null || true)
+MISSING=()
+for s in "registered active channels" \
+         "refreshed active channels" \
+         "default model has no registered execution channel" \
+         "channel reconcile loop started"; do
+    grep -qF -- "$s" <<<"$STRINGS_OUT" || MISSING+=("$s")
+done
+if (( ${#MISSING[@]} > 0 )); then
+    red "REFUSING TO DEPLOY — artifact is missing:"
+    for m in "${MISSING[@]}"; do red "    - $m"; done
+    red "  These strings are emitted by the production entry (cmd/server/main.go)."
+    red "  A build from the legacy entry registers no channels and serves stubs."
+    red "  Check that the build used '$ENTRY' and not './cmd'."
+    rm -f "$BUILD_OUT"
+    exit 1
+fi
+green "artifact gate passed (channel registration present)"
+
+if [[ "${1:-}" == "--build-only" ]]; then
+    green "built + gated: $BUILD_OUT"
+    exit 0
+fi
+
+# --- 3. deploy via the canonical rolling swap --------------------------------
+if [[ ! -x "$DEPLOYER" ]]; then
+    red "canonical deployer $DEPLOYER is missing."
+    red "Do NOT hand-roll stop/cp/start — use $DEPLOYER, or restore it first."
+    rm -f "$BUILD_OUT"
+    exit 1
+fi
+info "deploying via $DEPLOYER"
+sudo -n "$DEPLOYER" "$BUILD_OUT"
+rm -f "$BUILD_OUT"
+
+# --- 4. verify behaviour, not strings ---------------------------------------
+API_KEY=$(grep -oP '(?<=^ADMIN_API_KEY=).*' "$PROJ/.env" 2>/dev/null | head -1)
+[[ -n "$API_KEY" ]] || API_KEY=ok0115ok
+
+info "verifying /v1/models catalogue size..."
+N=$(curl -s -m 20 "$GATEWAY/v1/models" -H "Authorization: Bearer $API_KEY" \
+      | python3 -c 'import sys,json;print(len(json.load(sys.stdin).get("data",[])))' 2>/dev/null || echo 0)
+if (( N < 6 )); then
+    red "only $N models listed (expected >= 6) — channels likely not registered."
+    red "check: journalctl -u llm-gateway@1.service | grep 'resolved execution route'"
+    red "         (a literal channel=\"\" means the stub-fallback failure mode)"
+    exit 1
+fi
+green "/v1/models = $N"
+
+info "verifying a real completion (must not be a mock stub)..."
+# The verify model must be one that actually has an active channel with credit.
+# Hardcoding a single model made this step report a FAILED deploy on a healthy
+# binary: deepseek-v4-flash had 0 active channels, the request fell through to
+# a provider with balance=0, and "credit insufficient balance" was printed as
+# "unexpected completion shape" (2026-11-22).
+VERIFY_MODELS="${DEPLOY_VERIFY_MODELS:-beam-free,baidu/ernie-5.5-flash-preview:free,glm-5.3,deepseek-v4.1-flash}"
+VERIFY_OK=0
+LAST_RESP=""
+for VM in ${VERIFY_MODELS//,/ }; do
+    RESP=$(curl -s -m 60 "$GATEWAY/v1/chat/completions" \
+            -H "Authorization: Bearer $API_KEY" -H 'Content-Type: application/json' \
+            -d "{\"model\":\"$VM\",\"messages\":[{\"role\":\"user\",\"content\":\"reply OK\"}],\"max_tokens\":30}" 2>/dev/null || echo "")
+    if grep -qF "mock response" <<<"$RESP"; then
+        red "completion is still a mock stub — the deployed binary registered no channels."
+        exit 1
+    fi
+    if grep -qF '"choices"' <<<"$RESP"; then
+        green "real completion confirmed (model=$VM)"
+        VERIFY_OK=1
+        break
+    fi
+    # A single model's quota/credit problem says nothing about the deploy.
+    LAST_RESP="$RESP"
+    yellow "  $VM unavailable: $(truncate_str "${RESP:0:120}")"
+done
+if (( VERIFY_OK == 0 )); then
+    red "no verify model produced a completion — channels may not be registered."
+    red "last response: ${LAST_RESP:0:300}"
+    red "override with DEPLOY_VERIFY_MODELS=<m1,m2>"
+    exit 1
+fi
+
+info "registration log:"
+journalctl -u llm-gateway@1.service --since "3 min ago" --no-pager 2>/dev/null \
+    | grep -E "registered active channels" | tail -2 || true
+
+green ""
+green "deploy + verify complete"

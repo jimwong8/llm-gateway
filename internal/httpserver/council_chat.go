@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"log/slog"
 
@@ -374,6 +375,22 @@ func councilCandidateUsable(text string, finishReason string) bool {
 	return strings.TrimSpace(text) != ""
 }
 
+// councilTruncatedMinRunes is how much of a length-truncated answer is still
+// worth keeping. Below this the model has not said enough to contribute.
+const councilTruncatedMinRunes = 200
+
+// councilSalvageableTruncation reports whether a truncated answer is still
+// usable as a partial contribution.
+//
+// Dropping it outright cost a whole seat: measured 2026-11-22, 43 truncations
+// in 24h and each one removed a candidate from the fan-out (a request with two
+// truncations fell below the minimum and degraded to a single-pass answer). A
+// cut-off 4000-token answer is far more informative than no answer, and the
+// cut-off is a budget artefact, not a model failure.
+func councilSalvageableTruncation(text string) bool {
+	return utf8.RuneCountInString(strings.TrimSpace(text)) >= councilTruncatedMinRunes
+}
+
 // councilModelBehaviourErrors are the failure labels the council ITSELF assigns
 // when the model did answer but the answer was unusable. They are the only
 // failures that say something about the model.
@@ -408,7 +425,30 @@ func councilFailureChargeable(a councilAnswer) bool {
 	return councilModelBehaviourErrors[strings.TrimSpace(a.Error)]
 }
 
-const councilRequestTimeout = 600 * time.Second
+const councilRequestTimeoutDefault = 600 * time.Second
+
+// councilTimeoutFromEnv reads a seconds value from env, clamped to a sane band.
+func councilTimeoutFromEnv(name string, def time.Duration, minSec, maxSec int) time.Duration {
+	if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			if n < minSec {
+				n = minSec
+			}
+			if n > maxSec {
+				n = maxSec
+			}
+			return time.Duration(n) * time.Second
+		}
+	}
+	return def
+}
+
+// councilRequestTimeout bounds the WHOLE council request. Env-tunable
+// (COUNCIL_REQUEST_TIMEOUT_SEC) so a stuck council can be capped far below
+// the 600s default instead of hanging the caller for minutes.
+func councilRequestTimeout() time.Duration {
+	return councilTimeoutFromEnv("COUNCIL_REQUEST_TIMEOUT_SEC", councilRequestTimeoutDefault, 15, 900)
+}
 
 // The candidates are INPUT to the synthesizer, not the answer. At 2500+ chars
 // each, the synthesizer reads ~7500 chars and then writes its own ~2500-char
@@ -437,6 +477,10 @@ type councilAnswer struct {
 	LatencyMS  int64
 	Prompt     int
 	Completion int
+	// Truncated marks an answer that ran out of output budget. The text is
+	// real but incomplete; the synthesizer must be told so it does not treat
+	// a cut-off sentence as the model's final position.
+	Truncated bool
 }
 
 // recordCouncilUsage writes one aggregate usage_events row for a council
@@ -635,13 +679,21 @@ const councilSynthMinTokens = 1200
 // budget is much longer (to carry 1M-token inputs), so a candidate that hangs
 // on a stalled upstream must not hold the whole fan-out hostage. Measured
 // healthy candidates answer 1M-token inputs in under 70s.
-const councilCandidateTimeout = 120 * time.Second
+const councilCandidateTimeoutDefault = 120 * time.Second
+
+func councilCandidateTimeout() time.Duration {
+	return councilTimeoutFromEnv("COUNCIL_CANDIDATE_TIMEOUT_SEC", councilCandidateTimeoutDefault, 10, 600)
+}
 
 // councilSynthTimeout bounds ONE synthesis attempt. The overall council
 // deadline is much longer (to carry 1M-token inputs), so a synthesis attempt
 // that cannot finish in this window must give up and try the next candidate
 // rather than hang the request for the full council budget.
-const councilSynthTimeout = 60 * time.Second
+const councilSynthTimeoutDefault = 60 * time.Second
+
+func councilSynthTimeout() time.Duration {
+	return councilTimeoutFromEnv("COUNCIL_SYNTH_TIMEOUT_SEC", councilSynthTimeoutDefault, 10, 600)
+}
 
 // COUNCIL_TRIAGE_ENABLED: when "1", lightweight triage sends simple requests
 // straight to the strongest candidate (saves 4-8x cost/latency) instead of the
@@ -799,7 +851,7 @@ func (s *Server) chatCompletionsCouncilTriage(w http.ResponseWriter, r *http.Req
 	sub := req
 	sub.Model = triageModel
 	sub.Messages = withConflictInstruction(req.Messages)
-	ctx, cancel := context.WithTimeout(r.Context(), councilRequestTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), councilRequestTimeout())
 	defer cancel()
 	t0 := time.Now()
 	// The triage path has no second candidate, so an empty or truncated
@@ -956,7 +1008,7 @@ func (s *Server) chatCompletionsCouncil(w http.ResponseWriter, r *http.Request, 
 					sub.MaxTokens = cap
 				}
 			}
-			ctx, cancel := context.WithTimeout(r.Context(), councilCandidateTimeout)
+			ctx, cancel := context.WithTimeout(r.Context(), councilCandidateTimeout())
 			defer cancel()
 			// Retry an empty or truncated answer instead of dropping the
 			// seat. The provider round-robins to another key on the next
@@ -1009,6 +1061,16 @@ func (s *Server) chatCompletionsCouncil(w http.ResponseWriter, r *http.Request, 
 						"channel", answers[i].Channel)
 					time.Sleep(time.Duration(attempt+1) * 2 * time.Second)
 					continue
+				}
+				// A truncated answer is a budget artefact, not a model failure:
+				// keep the partial text and tell the synthesizer it is partial.
+				if finishReason == "length" && councilSalvageableTruncation(answers[i].Content) {
+					answers[i].Error = ""
+					answers[i].Truncated = true
+					slog.Info("council candidate salvaged from truncation", "model", model,
+						"runes", utf8.RuneCountInString(strings.TrimSpace(answers[i].Content)),
+						"attempts", attempt+1)
+					return
 				}
 				slog.Warn("council candidate dropped", "model", model,
 					"reason", answers[i].Error, "attempts", attempt+1)
@@ -1098,7 +1160,11 @@ func (s *Server) chatCompletionsCouncil(w http.ResponseWriter, r *http.Request, 
 					content = string(r[:inputChars]) + "\n...[truncated]"
 				}
 			}
-			sb.WriteString(fmt.Sprintf("--- %s (%s) ---\n%s\n\n", lbl, a.Model, content))
+			partial := ""
+			if a.Truncated {
+				partial = " [PARTIAL: this answer was cut off by its output limit; do not treat its ending as a position]"
+			}
+			sb.WriteString(fmt.Sprintf("--- %s (%s)%s ---\n%s\n\n", lbl, a.Model, partial, content))
 		}
 		synthReq := providers.ChatCompletionRequest{
 			Model: synth,
@@ -1151,7 +1217,7 @@ func (s *Server) chatCompletionsCouncil(w http.ResponseWriter, r *http.Request, 
 		var err error
 		synthContent := ""
 		for _, cand := range synthChain {
-			sctx, scancel := context.WithTimeout(r.Context(), councilSynthTimeout)
+			sctx, scancel := context.WithTimeout(r.Context(), councilSynthTimeout())
 			// The request must carry the model being tried. It was built once
 			// with the original synthesizer and never updated, so every
 			// fallback attempt asked the upstream for the ORIGINAL model —

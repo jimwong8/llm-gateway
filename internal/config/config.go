@@ -166,7 +166,7 @@ func Load() Config {
 		CouncilSynthesizer:                    getenv("COUNCIL_SYNTHESIZER", "sensenova-6.8-flash-lite"),
 		CouncilTriageModel:                    getenv("COUNCIL_TRIAGE_MODEL", ""),
 		CouncilTriageEnabled:                  getenvBool("COUNCIL_TRIAGE_ENABLED", false),
-		CouncilTriageMaxPrompt:                getenvInt("COUNCIL_TRIAGE_MAX_PROMPT", 500),
+		CouncilTriageMaxPrompt:                getenvInt("COUNCIL_TRIAGE_MAX_PROMPT", 20),
 		ReasoningAutoOffModels:                getenv("REASONING_AUTO_OFF_MODELS", "deepseek-flash,deepseek-v4-flash,deepseek-v4-flash-0731,glm-5.2,glm-5.3,glm-5.3-flash,minimaxai/minimax-m3,MiniMax-M3,deepseek-ai/deepseek-v4-pro-0813,minimax/minimax-m3:free,nvidia/nemotron-3-ultra-550b-a55b:free,nvidia/nemotron-3.5-lightning:free"),
 		ReasoningStripContent:                 getenvBool("REASONING_STRIP_CONTENT", false),
 		LongContextWorkerReaderCandidates:     getenv("LONG_CONTEXT_WORKER_READER_CANDIDATES", ""),
