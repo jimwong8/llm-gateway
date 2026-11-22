@@ -936,6 +936,14 @@ func (l *councilLearner) loadProfiles(ctx context.Context) {
 			l.profiles[p.Model] = map[councilTaskBucket]*councilCandidateProfile{}
 		}
 		cp := p
+		// Recompute from the persisted evidence instead of trusting the stored
+		// score. The column is a snapshot of whatever councilScore() said when
+		// the row was last written, so changing the scoring rules leaves every
+		// untouched row frozen under the OLD rules — a model exiled by the old
+		// hard-0.5 cutoff stays exiled at 0.05 forever, and the fix never takes
+		// effect for it. Measured 2026-11-22: deepseek-v4.1-flash still carried
+		// score=0.050 written on 11-21, hours after the Wilson rewrite shipped.
+		cp.Score = councilScore(&cp)
 		l.profiles[p.Model][p.Bucket] = &cp
 		loaded++
 	}
