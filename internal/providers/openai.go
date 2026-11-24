@@ -56,6 +56,7 @@ func (p *OpenAIProvider) ChatCompletion(ctx context.Context, req ChatCompletionR
 	req = p.sanitizeForUpstream(p.prepareNIMRequest(req))
 	p.injectNousTags(&req)
 	p.throttleStep5(&req)
+	normalizeMixedContent(&req)
 	body, err := json.Marshal(req)
 	if err != nil {
 		return ChatCompletionResponse{}, fmt.Errorf("marshal request: %w", err)
@@ -216,6 +217,7 @@ func (p *OpenAIProvider) ChatCompletionStream(ctx context.Context, req ChatCompl
 	req.Stream = true
 	p.injectNousTags(&req)
 	p.throttleStep5(&req)
+	normalizeMixedContent(&req)
 	body, err := json.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("marshal request: %w", err)
