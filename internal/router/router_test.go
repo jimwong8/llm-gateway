@@ -6,6 +6,38 @@ import (
 	"llm-gateway/gateway/internal/providers"
 )
 
+// AUTO + image request must route to the configured vision model, while a
+// text-only AUTO request must stay on the text pool.
+func TestDecide_VisionRequest(t *testing.T) {
+	r := New("openai", "text-a")
+	r.SetDefaultModelPool([]string{"text-a"})
+	r.RegisterProductionModel("vision-a", "openai", "vision", "vision model")
+	r.SetVisionModels([]string{"vision-a"})
+
+	req := providers.ChatCompletionRequest{
+		Model: "AUTO",
+		Messages: []providers.ChatMessage{{
+			Role:       "user",
+			RawContent: []byte(`[{"type":"text","text":"what color"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]`),
+		}},
+	}
+	d := r.Decide(req)
+	if d.Model != "vision-a" {
+		t.Fatalf("multimodal AUTO should route to vision model, got %q", d.Model)
+	}
+	if d.RouteMode != "vision" {
+		t.Fatalf("route mode = %q, want vision", d.RouteMode)
+	}
+
+	textReq := providers.ChatCompletionRequest{
+		Model:    "AUTO",
+		Messages: []providers.ChatMessage{{Role: "user", Content: "hello"}},
+	}
+	if d2 := r.Decide(textReq); d2.Model == "vision-a" || d2.RouteMode == "vision" {
+		t.Fatalf("text-only AUTO must not route to vision, got model=%q mode=%q", d2.Model, d2.RouteMode)
+	}
+}
+
 func TestRouter_Decide_ManualOverride(t *testing.T) {
 	r := New("default-prov", "default-model")
 

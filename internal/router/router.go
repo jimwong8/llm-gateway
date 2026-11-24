@@ -108,6 +108,7 @@ type Router struct {
 	metrics            map[string]HistoricalMetrics
 	healthCheck        func(provider string) bool
 	modelAvailable     func(model string) bool
+	visionModels       []string       // AUTO multimodal: ordered vision-model candidates
 	contextWindows     map[string]int // declared/provider context window
 	safeContextWindows map[string]int // measured safe execution window
 	modelScores        map[string]ModelScore
@@ -146,6 +147,38 @@ func (r *Router) initializeControlPlane() {
 	if r.abilities == nil {
 		r.abilities = map[string]Ability{}
 	}
+}
+
+// SetVisionModels sets the ordered candidate list AUTO uses for multimodal
+// (image) requests. Text-pool members are never used for images.
+func (r *Router) SetVisionModels(models []string) {
+	clean := make([]string, 0, len(models))
+	for _, m := range models {
+		if m = strings.TrimSpace(m); m != "" {
+			clean = append(clean, m)
+		}
+	}
+	r.visionModels = clean
+}
+
+// pickVisionModel returns the first vision model that currently has a live
+// channel. When every candidate is cooling down it still returns the first
+// configured model, so a multimodal request gets an explicit vision route (and
+// a clear upstream error) rather than being silently sent to a text model.
+func (r *Router) pickVisionModel() (string, bool) {
+	if len(r.visionModels) == 0 {
+		return "", false
+	}
+	for _, m := range r.visionModels {
+		if r.modelAvailable != nil && !r.modelAvailable(m) {
+			continue
+		}
+		if _, ok := r.channelForModel(m); !ok {
+			continue
+		}
+		return m, true
+	}
+	return r.visionModels[0], true
 }
 
 func (r *Router) SetModelContextWindows(windows map[string]int) {
@@ -280,6 +313,27 @@ func (r *Router) Decide(req providers.ChatCompletionRequest) Decision {
 			decision.Provider = channel.Provider
 		}
 		return decision
+	}
+
+	// AUTO + multimodal (image) request: route to a vision model. Text-pool
+	// members reject image content or answer nonsense, so 带图请求必须从文本池
+	// 分流到已注册的视觉模型。只在真正的 AUTO 请求（无显式模型/候选/通道）生效。
+	if req.HasImages() && strings.TrimSpace(req.PreferredModel) == "" &&
+		strings.TrimSpace(req.RouteChannel) == "" && len(req.CandidateModels) == 0 {
+		if vm, ok := r.pickVisionModel(); ok {
+			decision := Decision{
+				Model:     vm,
+				Provider:  "custom",
+				Task:      "vision",
+				RouteMode: "vision",
+				Reason:    "multimodal request routed to vision model",
+			}
+			if channel, ok2 := r.channelForModel(vm); ok2 {
+				decision.Channel = channel.ID
+				decision.Provider = channel.Provider
+			}
+			return decision
+		}
 	}
 
 	// 全局策略优先（仅在没有明确模型时）

@@ -25,6 +25,8 @@ type Config struct {
 	EmbeddingServiceModel                 string
 	EmbeddingServiceDimensions            int
 	DefaultModelPool                      string
+	VisionModels                          string
+	VisionMinMaxTokens                    int
 	ModelContextWindows                   map[string]int
 	ContextSafetyRatio                    float64
 	ContextAutoCompressEnabled            bool
@@ -181,6 +183,8 @@ func Load() Config {
 		DefaultProvider:                       getenv("DEFAULT_PROVIDER", "openai"),
 		DefaultModel:                          getenv("DEFAULT_MODEL", "gpt-4o-mini"),
 		DefaultModelPool:                      getenv("DEFAULT_MODEL_POOL", ""),
+		VisionModels:                          getenv("AUTO_VISION_MODELS", "nvidia/nemotron-3.5-super-vl-120b-a12b,moss-vl-1.0"),
+		VisionMinMaxTokens:                    getenvInt("AUTO_VISION_MIN_MAX_TOKENS", 4096),
 		MockMode:                              getenvBool("MOCK_MODE", true),
 		OpenAIBaseURL:                         strings.TrimRight(getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"), "/"),
 		OpenAIAPIKey:                          getenv("OPENAI_API_KEY", ""),

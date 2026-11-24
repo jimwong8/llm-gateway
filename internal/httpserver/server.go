@@ -2181,6 +2181,18 @@ func (s *Server) mod1UpstreamModelFor(channelID string) (string, bool) {
 // councilAutoRouteEnv enables routing complex AUTO requests to the council.
 const councilAutoRouteEnv = "COUNCIL_AUTO_ROUTE"
 
+// councilToolWorkerEnv names the concrete tool-capable model that serves
+// council* requests when tools are present (the council fan-out cannot emit
+// tool_calls). Defaults to deepseek-v4-flash.
+const councilToolWorkerEnv = "COUNCIL_TOOL_WORKER_MODEL"
+
+func councilToolWorkerModel() string {
+	if v := strings.TrimSpace(os.Getenv(councilToolWorkerEnv)); v != "" {
+		return strings.ToLower(v)
+	}
+	return "deepseek-v4-flash"
+}
+
 // councilAutoMinPromptEnv is the prompt length above which an AUTO request
 // may be routed to the council. The council's own triage threshold is 20
 // characters, which is right for an explicitly requested council (the
@@ -2246,6 +2258,24 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// model can safely accept.
 	requestedModel := strings.ToLower(strings.TrimSpace(req.Model))
 
+	// Tool-calling requests must never enter the council fan-out. The council
+	// (and its triage shortcut) synthesizes free text and never returns
+	// tool_calls, so an agent loop bound to model=council would only ever
+	// "talk, never act". When the request carries tools, re-route any
+	// council* model to a concrete tool-capable worker model and let the
+	// normal tool-calling path below answer with real tool_calls. Text-only
+	// requests keep the full multi-model council behaviour.
+	if len(req.Tools) > 0 {
+		switch requestedModel {
+		case "council", "modc", "council-s", "council-structured", "council-review", "council-verify":
+			requestedModel = councilToolWorkerModel()
+			// The normal path sends req.Model upstream, so the re-route must
+			// rewrite the request body too, otherwise the upstream receives
+			// the literal "council" and 404s with model_not_found.
+			req.Model = requestedModel
+		}
+	}
+
 	// 1Mvir (virtual-long-1m) is the long-context orchestrator: serve it inline
 	// over the chat-completions surface instead of routing it to an upstream
 	// channel. It has no context-window ceiling, so it bypasses the window and
@@ -2265,7 +2295,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// threshold: AUTO carries the whole traffic, and a route that moved
 	// every request to a 30s multi-model call would be a downgrade for the
 	// trivial ones even if the quality went up.
-	if requestedModel == "auto" && s.councilAutoRouteEligible(req) {
+	if requestedModel == "auto" && len(req.Tools) == 0 && s.councilAutoRouteEligible(req) {
 		s.chatCompletionsCouncil(w, r, req, requestID)
 		return
 	}
@@ -2567,6 +2597,12 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	decision := s.router.Decide(req)
+	// 视觉模型多为 reasoning 模型：max_tokens 太小会被思考吃光、正文为空。
+	// AUTO 多模态路由（RouteMode=vision）时抬到下限，避免空正文。
+	if decision.RouteMode == "vision" && s.cfg.VisionMinMaxTokens > 0 && req.MaxTokens < s.cfg.VisionMinMaxTokens {
+		req.MaxTokens = s.cfg.VisionMinMaxTokens
+		w.Header().Set("X-Vision-Max-Tokens", fmt.Sprintf("%d", s.cfg.VisionMinMaxTokens))
+	}
 	// AUTO 的 req.Model 是 "AUTO"，上游模型要等 Decide 之后才知道；
 	// 这里按 decision.Model 再做一次 none->low，避免 beam 系 400。
 	if eff := strings.ToLower(strings.TrimSpace(req.ReasoningEffort)); (eff == "" || eff == "none") &&
@@ -3049,6 +3085,12 @@ func (s *Server) streamChatCompletion(w http.ResponseWriter, r *http.Request, re
 	var body io.ReadCloser
 	var err error
 	var usedModel string
+	// A rate-limited candidate must not fail the whole request: when AUTO hands us a
+	// fallback chain, the correct behaviour is to try the next model. Remember the 429
+	// and only surface it if EVERY candidate fails. (Single-candidate requests keep the
+	// old fast-429 behaviour, which is what callers of an explicit model expect.)
+	var rateLimitErr error
+	var rateLimitRetryAfter int
 	for i, c := range candidates {
 		if c.model == "" {
 			continue
@@ -3073,7 +3115,7 @@ func (s *Server) streamChatCompletion(w http.ResponseWriter, r *http.Request, re
 			// directly instead of walking the rest of the candidate list and
 			// ending on the router's fallback model.
 			errStr := modelErr.Error()
-			if strings.Contains(errStr, "rate_limit") || strings.Contains(errStr, "429") {
+			if isChannelThrottleError(errStr) {
 				retryAfter := 30
 				if idx := strings.Index(errStr, `retry_after":`); idx >= 0 {
 					digits := ""
@@ -3090,12 +3132,10 @@ func (s *Server) streamChatCompletion(w http.ResponseWriter, r *http.Request, re
 						}
 					}
 				}
-				w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
-				w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(time.Now().Unix()+int64(retryAfter), 10))
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusTooManyRequests)
-				w.Write([]byte(`{"error":{"message":"Rate limit exceeded","type":"rate_limit_error","retry_after":` + strconv.Itoa(retryAfter) + `,"code":"rate_limit_exceeded"}}`))
-				return
+				rateLimitErr = modelErr
+				rateLimitRetryAfter = retryAfter
+				err = modelErr
+				continue
 			}
 			err = modelErr
 			continue
@@ -3130,6 +3170,18 @@ func (s *Server) streamChatCompletion(w http.ResponseWriter, r *http.Request, re
 		break
 	}
 	if body == nil {
+		if rateLimitErr != nil {
+			retryAfter := rateLimitRetryAfter
+			if retryAfter <= 0 {
+				retryAfter = 30
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+			w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(time.Now().Unix()+int64(retryAfter), 10))
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			w.Write([]byte(`{"error":{"message":"Rate limit exceeded","type":"rate_limit_error","retry_after":` + strconv.Itoa(retryAfter) + `,"code":"rate_limit_exceeded"}}`))
+			return
+		}
 		if err == nil {
 			err = fmt.Errorf("no model candidate available")
 		}
@@ -4284,7 +4336,41 @@ func internalError(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]any{"message": "resource not found", "type": "not_found_error"}})
 		return
 	}
+	// A local channel rate gate (max_concurrency / wait_timeout / no available
+	// channel) is transient BACKPRESSURE, not an internal fault. Returning 500
+	// here makes clients (e.g. Hermes) treat it as a hard error and switch to a
+	// fallback model; 429 + Retry-After makes them back off and retry instead.
+	if isChannelThrottleError(err.Error()) {
+		w.Header().Set("Retry-After", "5")
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": map[string]any{"message": err.Error(), "type": "rate_limit_error", "code": "channel_rate_gate"}})
+		return
+	}
 	writeJSON(w, http.StatusInternalServerError, map[string]any{"error": map[string]any{"message": err.Error(), "type": "internal_server_error"}})
+}
+
+// isChannelThrottleError reports whether err text is the gateway's own
+// per-channel admission control (transient) rather than a real failure.
+// The registry emits several wordings ("channel rate gate: channel rate limit
+// (max_concurrency)", "... rate limit (wait_timeout)", "... no available
+// channel"), so a single "rate_limit" substring is not enough — the older
+// check used an underscore and missed the space-separated real messages.
+func isChannelThrottleError(s string) bool {
+	if s == "" {
+		return false
+	}
+	l := strings.ToLower(s)
+	for _, marker := range []string{
+		"channel rate gate",
+		"no available channel",
+		"rate limit (max_concurrency)",
+		"rate limit (wait_timeout)",
+		"rate_limit",
+	} {
+		if strings.Contains(l, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func internalErrorLang(w http.ResponseWriter, r *http.Request, err error, key string) {

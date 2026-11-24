@@ -5,6 +5,20 @@ import (
 	"testing"
 )
 
+func TestHasImages(t *testing.T) {
+	withImg := ChatCompletionRequest{Messages: []ChatMessage{{
+		Role:       "user",
+		RawContent: json.RawMessage(`[{"type":"text","text":"x"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA"}}]`),
+	}}}
+	if !withImg.HasImages() {
+		t.Fatal("expected HasImages=true for image content")
+	}
+	textOnly := ChatCompletionRequest{Messages: []ChatMessage{{Role: "user", Content: "hello"}}}
+	if textOnly.HasImages() {
+		t.Fatal("expected HasImages=false for text-only request")
+	}
+}
+
 // Once a request carries an image (array content), a memory-injected system
 // message that is still a plain string must be lifted to the array form, or the
 // upstream vision model rejects the whole request (moss-vl: invalid_field_value).

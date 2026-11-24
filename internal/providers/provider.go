@@ -154,6 +154,31 @@ func normalizeMixedContent(req *ChatCompletionRequest) {
 	}
 }
 
+// HasImages reports whether any message carries an image content part.
+// AUTO routing uses this to send multimodal requests to a vision model instead
+// of a text-pool member (which would reject image content or answer nonsense).
+func (r ChatCompletionRequest) HasImages() bool {
+	for i := range r.Messages {
+		raw := r.Messages[i].RawContent
+		if len(raw) == 0 {
+			continue
+		}
+		var parts []map[string]any
+		if json.Unmarshal(raw, &parts) != nil {
+			continue
+		}
+		for _, p := range parts {
+			if t, _ := p["type"].(string); t == "image_url" {
+				return true
+			}
+			if _, ok := p["image_url"]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 type ChatTool struct {
 	Type     string           `json:"type,omitempty"`
 	Function ChatToolFunction `json:"function,omitempty"`

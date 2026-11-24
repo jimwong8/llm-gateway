@@ -137,6 +137,17 @@ func main() {
 	// AUTO 选模型前先问一句"这个模型现在还有活渠道吗"(冷却/预算感知),
 	// 否则池里被限流的成员会一直被选中, 每个请求白等。
 	modelRouter.SetModelAvailabilityCheck(registry.ModelAvailable)
+	// AUTO 多模态：带图请求路由到视觉模型（文本池成员会拒图）。
+	// 视觉模型不进 DEFAULT_MODEL_POOL，因此纯文本 AUTO 永不落到它们。
+	visionModels := make([]string, 0)
+	for _, m := range strings.Split(cfg.VisionModels, ",") {
+		if m = strings.TrimSpace(m); m != "" {
+			modelRouter.RegisterProductionModel(m, "openai", "vision", "AUTO multimodal vision model")
+			visionModels = append(visionModels, m)
+		}
+	}
+	modelRouter.SetVisionModels(visionModels)
+	slog.Info("AUTO vision models registered", "models", visionModels)
 	// AUTO pool is homogeneous 1M per product design; env may override.
 	if len(cfg.ModelContextWindows) == 0 {
 		windows := make(map[string]int, len(defaultPool))
