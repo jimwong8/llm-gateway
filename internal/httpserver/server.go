@@ -2103,6 +2103,9 @@ func (s *Server) models(w http.ResponseWriter, _ *http.Request) {
 		}
 		data = append(data, row)
 	}
+	// AUTO is a virtual router model: each request picks a concrete upstream
+	// model, but clients that discover models via /v1/models must see it too.
+	data = append(data, map[string]any{"id": "AUTO", "object": "model", "owned_by": "gateway", "task": "general", "description": "automatic routing across the active model pool"})
 	// Virtual orchestrator models served inline (not via router channels).
 	data = append(data, map[string]any{"id": "council", "object": "model", "owned_by": "gateway", "task": "general", "description": "multi-model parallel consensus (3 family-diverse models + synthesis)"})
 	data = append(data, map[string]any{"id": "modc", "object": "model", "owned_by": "gateway", "task": "general", "description": "multi-model parallel consensus (3 family-diverse models + synthesis)"})
