@@ -237,24 +237,36 @@ type CompletionUsage struct {
 	CacheWriteTokens    int                 `json:"cache_write_tokens,omitempty"`
 }
 
+// ChatChoiceMessage is the assistant turn carried inside a choice.
+//
+// It used to exist only as an anonymous struct field of ChatCompletionResponse.
+// Adding tool_call_id/tool_calls then silently broke every literal that
+// repeated the shape -- including two test files that stayed uncompilable for
+// months. One named type means one definition to keep in sync.
+type ChatChoiceMessage struct {
+	Role             string         `json:"role"`
+	Content          string         `json:"content"`
+	Reasoning        string         `json:"reasoning,omitempty"`
+	ReasoningContent string         `json:"reasoning_content,omitempty"`
+	ToolCallID       string         `json:"tool_call_id,omitempty"`
+	ToolCalls        []ChatToolCall `json:"tool_calls,omitempty"`
+}
+
+// ChatChoice is one completion candidate. Field tags are unchanged, so the
+// wire format is byte-identical to the previous anonymous struct.
+type ChatChoice struct {
+	Index        int               `json:"index"`
+	Message      ChatChoiceMessage `json:"message"`
+	FinishReason string            `json:"finish_reason"`
+}
+
 type ChatCompletionResponse struct {
-	ID      string `json:"id"`
-	Object  string `json:"object"`
-	Created int64  `json:"created"`
-	Model   string `json:"model"`
-	Choices []struct {
-		Index   int `json:"index"`
-		Message struct {
-			Role             string         `json:"role"`
-			Content          string         `json:"content"`
-			Reasoning        string         `json:"reasoning,omitempty"`
-			ReasoningContent string         `json:"reasoning_content,omitempty"`
-			ToolCallID       string         `json:"tool_call_id,omitempty"`
-			ToolCalls        []ChatToolCall `json:"tool_calls,omitempty"`
-		} `json:"message"`
-		FinishReason string `json:"finish_reason"`
-	} `json:"choices"`
-	Usage CompletionUsage `json:"usage"`
+	ID      string          `json:"id"`
+	Object  string          `json:"object"`
+	Created int64           `json:"created"`
+	Model   string          `json:"model"`
+	Choices []ChatChoice    `json:"choices"`
+	Usage   CompletionUsage `json:"usage"`
 }
 
 type Provider interface {

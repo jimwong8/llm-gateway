@@ -146,20 +146,20 @@ func (s *Server) chatCompletionsLongContext(w http.ResponseWriter, r *http.Reque
 	taskID := "lct_" + uuid.NewString()
 	sessionID := strings.TrimSpace(req.SessionID)
 	ci := longcontext.CreateTaskInput{
-		ID:               taskID,
-		TenantID:         tenant,
-		UserID:           "hermes-chat",
-		SessionID:        sessionID,
-		Model:            "virtual-long-1m",
-		Mode:             "qa",
-		Query:            query,
-		InputSHA256:      longcontext.HashInput(docText),
-		InputTokens:      int64(len([]rune(docText)) / 4),
-		WorkerCount:      1,
-		RetrievalTopK:    32,
-		FinalBudget:      180000,
-		LeaseOwner:       "hermes-chat-" + requestID,
-		LeaseDuration:    10 * time.Minute,
+		ID:            taskID,
+		TenantID:      tenant,
+		UserID:        "hermes-chat",
+		SessionID:     sessionID,
+		Model:         "virtual-long-1m",
+		Mode:          "qa",
+		Query:         query,
+		InputSHA256:   longcontext.HashInput(docText),
+		InputTokens:   int64(len([]rune(docText)) / 4),
+		WorkerCount:   1,
+		RetrievalTopK: 32,
+		FinalBudget:   180000,
+		LeaseOwner:    "hermes-chat-" + requestID,
+		LeaseDuration: 10 * time.Minute,
 	}
 	task, existing, err := repo.CreateTask(r.Context(), ci)
 	if err != nil && !existing {
@@ -334,18 +334,7 @@ func longContextToChatCompletion(requestID, model string, final *longcontext.Fin
 		usage.CompletionTokens = len([]rune(answer)) / 4
 		usage.TotalTokens = usage.CompletionTokens
 	}
-	var choice struct {
-		Index   int `json:"index"`
-		Message struct {
-			Role             string         `json:"role"`
-			Content          string         `json:"content"`
-			Reasoning        string         `json:"reasoning,omitempty"`
-			ReasoningContent string         `json:"reasoning_content,omitempty"`
-			ToolCallID       string         `json:"tool_call_id,omitempty"`
-			ToolCalls        []providers.ChatToolCall `json:"tool_calls,omitempty"`
-		} `json:"message"`
-		FinishReason string `json:"finish_reason"`
-	}
+	var choice providers.ChatChoice
 	choice.Index = 0
 	choice.Message.Role = "assistant"
 	choice.Message.Content = answer
@@ -370,8 +359,8 @@ func chatChunkFromResponse(resp providers.ChatCompletionResponse, index int, con
 		"created": resp.Created,
 		"model":   resp.Model,
 		"choices": []map[string]any{{
-			"index": index,
-			"delta": map[string]any{"role": "assistant", "content": content},
+			"index":         index,
+			"delta":         map[string]any{"role": "assistant", "content": content},
 			"finish_reason": finish,
 		}},
 	}

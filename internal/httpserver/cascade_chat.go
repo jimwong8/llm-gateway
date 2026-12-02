@@ -397,19 +397,7 @@ func (s *Server) chatCompletionsCascade(w http.ResponseWriter, r *http.Request, 
 	if resp.Usage.TotalTokens == 0 && (resp.Usage.PromptTokens > 0 || resp.Usage.CompletionTokens > 0) {
 		resp.Usage.TotalTokens = resp.Usage.PromptTokens + resp.Usage.CompletionTokens
 	}
-	type cascadeChoice = struct {
-		Index   int `json:"index"`
-		Message struct {
-			Role             string                   `json:"role"`
-			Content          string                   `json:"content"`
-			Reasoning        string                   `json:"reasoning,omitempty"`
-			ReasoningContent string                   `json:"reasoning_content,omitempty"`
-			ToolCallID       string                   `json:"tool_call_id,omitempty"`
-			ToolCalls        []providers.ChatToolCall `json:"tool_calls,omitempty"`
-		} `json:"message"`
-		FinishReason string `json:"finish_reason"`
-	}
-	var choice cascadeChoice
+	var choice providers.ChatChoice
 	choice.Index = 0
 	choice.Message.Role = "assistant"
 	choice.Message.Content = finalContent

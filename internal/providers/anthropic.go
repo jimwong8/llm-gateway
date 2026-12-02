@@ -148,18 +148,7 @@ func (p *AnthropicProvider) ChatCompletion(ctx context.Context, req ChatCompleti
 		finishReason = "length"
 	}
 
-	var choice struct {
-		Index   int `json:"index"`
-		Message struct {
-			Role             string         `json:"role"`
-			Content          string         `json:"content"`
-			Reasoning        string         `json:"reasoning,omitempty"`
-			ReasoningContent string         `json:"reasoning_content,omitempty"`
-			ToolCallID       string         `json:"tool_call_id,omitempty"`
-			ToolCalls        []ChatToolCall `json:"tool_calls,omitempty"`
-		} `json:"message"`
-		FinishReason string `json:"finish_reason"`
-	}
+	var choice ChatChoice
 	choice.Index = 0
 	choice.Message.Role = "assistant"
 	choice.Message.Content = content
@@ -170,18 +159,7 @@ func (p *AnthropicProvider) ChatCompletion(ctx context.Context, req ChatCompleti
 		Object:  "chat.completion",
 		Created: time.Now().Unix(),
 		Model:   anthropicResp.Model,
-		Choices: []struct {
-			Index   int `json:"index"`
-			Message struct {
-				Role             string         `json:"role"`
-				Content          string         `json:"content"`
-				Reasoning        string         `json:"reasoning,omitempty"`
-				ReasoningContent string         `json:"reasoning_content,omitempty"`
-				ToolCallID       string         `json:"tool_call_id,omitempty"`
-				ToolCalls        []ChatToolCall `json:"tool_calls,omitempty"`
-			} `json:"message"`
-			FinishReason string `json:"finish_reason"`
-		}{choice},
+		Choices: []ChatChoice{choice},
 		Usage: CompletionUsage{
 			PromptTokens:     anthropicResp.Usage.InputTokens,
 			CompletionTokens: anthropicResp.Usage.OutputTokens,

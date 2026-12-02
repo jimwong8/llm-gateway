@@ -63,6 +63,36 @@ fi
 ENV_SUM_BEFORE=$(md5sum "$PROJ/.env" 2>/dev/null | cut -d' ' -f1)
 info "config snapshot: .env md5 ${ENV_SUM_BEFORE:0:12}"
 
+# --- 0.5 test gate -----------------------------------------------------------
+# The tree must be green before its bytes reach production. Tests were once
+# allowed to rot: two test files stopped compiling for months and nothing
+# noticed, because no step in the deploy path ever ran them.
+# SKIP_TEST_GATE=1 is the documented escape hatch for a hotfix; anything else
+# that fails this gate never gets near the rolling swap.
+# No trap here on purpose: line ~125 installs `trap release_lease EXIT`, and a
+# second EXIT trap would silently drop the lease release.
+VET_LOG="$PROJ/.deploy-vet.$$"
+TEST_LOG="$PROJ/.deploy-test.$$"
+if [[ "${SKIP_TEST_GATE:-0}" != "1" ]]; then
+    info "test gate: go vet ./... && go test ./... -count=1"
+    if ! go vet ./... >"$VET_LOG" 2>&1; then
+        red "go vet failed - refusing to deploy:"
+        while IFS= read -r line; do red "    $line"; done < <(head -20 "$VET_LOG")
+        rm -f "$VET_LOG" "$TEST_LOG"
+        exit 1
+    fi
+    if ! go test ./... -count=1 >"$TEST_LOG" 2>&1; then
+        red "go test failed - refusing to deploy (SKIP_TEST_GATE=1 to override):"
+        while IFS= read -r line; do red "    $line"; done < <(grep -E '^(FAIL|---)' "$TEST_LOG" | head -20)
+        rm -f "$VET_LOG" "$TEST_LOG"
+        exit 1
+    fi
+    rm -f "$VET_LOG" "$TEST_LOG"
+    green "test gate passed (go vet + go test)"
+else
+    yellow "test gate skipped (SKIP_TEST_GATE=1)"
+fi
+
 # --- 1. build ---------------------------------------------------------------
 info "building $ENTRY"
 rm -f "$BUILD_OUT"

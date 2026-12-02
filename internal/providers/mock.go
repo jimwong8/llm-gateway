@@ -39,18 +39,7 @@ func (m *MockProvider) ChatCompletion(_ context.Context, req ChatCompletionReque
 		Created: time.Now().Unix(),
 		Model:   model,
 	}
-	resp.Choices = []struct {
-		Index   int `json:"index"`
-		Message struct {
-			Role             string         `json:"role"`
-			Content          string         `json:"content"`
-			Reasoning        string         `json:"reasoning,omitempty"`
-			ReasoningContent string         `json:"reasoning_content,omitempty"`
-			ToolCallID       string         `json:"tool_call_id,omitempty"`
-			ToolCalls        []ChatToolCall `json:"tool_calls,omitempty"`
-		} `json:"message"`
-		FinishReason string `json:"finish_reason"`
-	}{{Index: 0, FinishReason: "stop"}}
+	resp.Choices = []ChatChoice{{Index: 0, FinishReason: "stop"}}
 	resp.Choices[0].Message.Role = "assistant"
 	resp.Choices[0].Message.Content = content
 	resp.Usage.PromptTokens = len(req.Messages) * 12
