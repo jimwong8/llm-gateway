@@ -195,7 +195,10 @@ info "verifying a real completion (must not be a mock stub)..."
 # binary: deepseek-v4-flash had 0 active channels, the request fell through to
 # a provider with balance=0, and "credit insufficient balance" was printed as
 # "unexpected completion shape" (2026-11-22).
-VERIFY_MODELS="${DEPLOY_VERIFY_MODELS:-beam-free,baidu/ernie-5.5-flash-preview:free,glm-5.3,deepseek-v4.1-flash}"
+# Defaults follow the live AUTO pool. beam-free and particle-1:free were
+# removed upstream (410 ModelDeprecated / 404 free tier retired), so keeping
+# them here only burned two failed attempts on every deploy.
+VERIFY_MODELS="${DEPLOY_VERIFY_MODELS:-deepseek-v4.1-flash,minimaxai/minimax-m3.1-flash,sensenova-6.8-flash-lite}"
 VERIFY_OK=0
 LAST_RESP=""
 for VM in ${VERIFY_MODELS//,/ }; do
