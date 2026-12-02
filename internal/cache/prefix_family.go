@@ -16,15 +16,24 @@ func BuildPrefixFamily(req providers.ChatCompletionRequest) string {
 	h := sha256.New()
 	h.Write([]byte(req.Model))
 	h.Write([]byte(req.TenantID))
-	msgs := req.Messages
-	end := len(msgs)
-	if end > 0 && msgs[end-1].Role == "user" {
-		end-- // exclude the current user tail; it changes every turn
-	}
-	for i := 0; i < end; i++ {
-		h.Write([]byte(msgs[i].Role))
-		h.Write([]byte(msgs[i].Content))
-		h.Write([]byte{0}) // role/content boundary
+	// Conversation-stable identity: hash ONLY the system message(s) plus the
+	// FIRST user message. Hashing the full history made the family change on
+	// every turn (history grows), so prefix-affinity pins never matched and
+	// multi-turn AUTO conversations visibly hopped models (2026-10-28).
+	firstUser := true
+	for _, m := range req.Messages {
+		if m.Role == "system" {
+			h.Write([]byte(m.Role))
+			h.Write([]byte(m.Content))
+			h.Write([]byte{0})
+			continue
+		}
+		if m.Role == "user" && firstUser {
+			h.Write([]byte(m.Role))
+			h.Write([]byte(m.Content))
+			h.Write([]byte{0})
+			firstUser = false
+		}
 	}
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }

@@ -1,254 +1,168 @@
 {
-  "ts": "2026-09-10T07:17:01.572753+00:00",
+  "ts": "2026-09-26T21:17:01.671680+00:00",
   "window_hours": "72",
   "models": [
     {
-      "model": "nvidia/riva-translate-4b-instruct-v1.1",
-      "requests": 18797,
-      "success_rate": 0.532,
-      "avg_latency_ms": 7758,
-      "p90_latency_ms": 15272,
-      "avg_tokens": 409
-    },
-    {
-      "model": "nvidia/ising-calibration-1.5-31b",
-      "requests": 13430,
-      "success_rate": 0.816,
-      "avg_latency_ms": 7585,
-      "p90_latency_ms": 15612,
-      "avg_tokens": 798
-    },
-    {
       "model": "sensenova-6.8-flash-lite",
-      "requests": 11097,
-      "success_rate": 0.445,
-      "avg_latency_ms": 6571,
-      "p90_latency_ms": 16151,
-      "avg_tokens": 426
+      "requests": 11543,
+      "success_rate": 0.934,
+      "avg_latency_ms": 4006,
+      "p90_latency_ms": 9348,
+      "avg_tokens": 769
     },
     {
       "model": "deepseek-v4-flash",
-      "requests": 9027,
-      "success_rate": 0.377,
-      "avg_latency_ms": 2779,
-      "p90_latency_ms": 5233,
-      "avg_tokens": 61
-    },
-    {
-      "model": "minimaxai/minimax-m3",
-      "requests": 6836,
-      "success_rate": 0.0,
-      "avg_latency_ms": 780,
-      "p90_latency_ms": 1255,
-      "avg_tokens": 0
+      "requests": 11146,
+      "success_rate": 0.923,
+      "avg_latency_ms": 2333,
+      "p90_latency_ms": 3667,
+      "avg_tokens": 102
     },
     {
       "model": "glm-5.3-flash",
-      "requests": 5901,
-      "success_rate": 0.723,
-      "avg_latency_ms": 3630,
-      "p90_latency_ms": 7135,
-      "avg_tokens": 122
+      "requests": 2855,
+      "success_rate": 0.625,
+      "avg_latency_ms": 7276,
+      "p90_latency_ms": 20004,
+      "avg_tokens": 120
     },
     {
       "model": "glm-5.2",
-      "requests": 1305,
-      "success_rate": 0.582,
-      "avg_latency_ms": 4174,
-      "p90_latency_ms": 12429,
-      "avg_tokens": 522
+      "requests": 2087,
+      "success_rate": 0.993,
+      "avg_latency_ms": 1514,
+      "p90_latency_ms": 1673,
+      "avg_tokens": 48
     },
     {
-      "model": "mimo-v2.5",
-      "requests": 868,
-      "success_rate": 0.695,
-      "avg_latency_ms": 12352,
-      "p90_latency_ms": 20006,
-      "avg_tokens": 295
+      "model": "kimi-k3",
+      "requests": 934,
+      "success_rate": 0.787,
+      "avg_latency_ms": 4032,
+      "p90_latency_ms": 7148,
+      "avg_tokens": 94
     },
     {
-      "model": "meituan/longcat-2.0:free",
-      "requests": 813,
-      "success_rate": 0.014,
-      "avg_latency_ms": 1497,
-      "p90_latency_ms": 563,
-      "avg_tokens": 2
+      "model": "deepseek-v4.1-flash",
+      "requests": 421,
+      "success_rate": 0.732,
+      "avg_latency_ms": 2342,
+      "p90_latency_ms": 2547,
+      "avg_tokens": 46
+    },
+    {
+      "model": "thinkingmachines/inkling:free",
+      "requests": 76,
+      "success_rate": 1.0,
+      "avg_latency_ms": 3177,
+      "p90_latency_ms": 5098,
+      "avg_tokens": 48
     },
     {
       "model": "KAT-Coder-Exp-72B-1010",
-      "requests": 86,
+      "requests": 50,
       "success_rate": 0.0,
-      "avg_latency_ms": 954,
-      "p90_latency_ms": 1426,
+      "avg_latency_ms": 1519,
+      "p90_latency_ms": 1797,
       "avg_tokens": 0
     },
     {
-      "model": "qwen3.8-flash",
-      "requests": 79,
-      "success_rate": 0.747,
-      "avg_latency_ms": 6959,
-      "p90_latency_ms": 20006,
-      "avg_tokens": 35
-    },
-    {
-      "model": "minimax/minimax-m3:free",
-      "requests": 27,
-      "success_rate": 0.185,
-      "avg_latency_ms": 6412,
-      "p90_latency_ms": 20006,
-      "avg_tokens": 33
-    },
-    {
-      "model": "minimax/minimax-m2.7:free",
-      "requests": 17,
-      "success_rate": 0.176,
-      "avg_latency_ms": 7618,
-      "p90_latency_ms": 12998,
-      "avg_tokens": 10
-    },
-    {
-      "model": "upstage/solar-pro4:free",
-      "requests": 15,
-      "success_rate": 0.0,
-      "avg_latency_ms": 530,
-      "p90_latency_ms": 559,
+      "model": "mimo-v2.5-free",
+      "requests": 13,
+      "success_rate": 0.154,
+      "avg_latency_ms": 9294,
+      "p90_latency_ms": 25721,
       "avg_tokens": 0
-    },
-    {
-      "model": "inclusionai/ling-3.0-flash-fin",
-      "requests": 15,
-      "success_rate": 0.0,
-      "avg_latency_ms": 74,
-      "p90_latency_ms": 218,
-      "avg_tokens": 0
-    },
-    {
-      "model": "poolside/laguna-s-2.1:free",
-      "requests": 15,
-      "success_rate": 0.0,
-      "avg_latency_ms": 513,
-      "p90_latency_ms": 658,
-      "avg_tokens": 0
-    },
-    {
-      "model": "poolside/laguna-xs-2.1:free",
-      "requests": 15,
-      "success_rate": 0.0,
-      "avg_latency_ms": 451,
-      "p90_latency_ms": 538,
-      "avg_tokens": 0
-    },
-    {
-      "model": "stepfun/step-3.7-flash:free",
-      "requests": 15,
-      "success_rate": 0.0,
-      "avg_latency_ms": 452,
-      "p90_latency_ms": 514,
-      "avg_tokens": 0
-    },
-    {
-      "model": "agnes-3.0-flash",
-      "requests": 15,
-      "success_rate": 0.0,
-      "avg_latency_ms": 577,
-      "p90_latency_ms": 936,
-      "avg_tokens": 0
-    },
-    {
-      "model": "MiniMax-M3",
-      "requests": 6,
-      "success_rate": 1.0,
-      "avg_latency_ms": 5828,
-      "p90_latency_ms": 11038,
-      "avg_tokens": 174
     },
     {
       "model": "moonshotai/kimi-k3",
+      "requests": 7,
+      "success_rate": 0.0,
+      "avg_latency_ms": 43116,
+      "p90_latency_ms": 60767,
+      "avg_tokens": 0
+    },
+    {
+      "model": "muse-spark-1.3-contributor-free",
       "requests": 5,
-      "success_rate": 0.0,
-      "avg_latency_ms": 1664,
-      "p90_latency_ms": 2317,
+      "success_rate": 0.4,
+      "avg_latency_ms": 12147,
+      "p90_latency_ms": 36227,
       "avg_tokens": 0
     },
     {
-      "model": "mod1",
-      "requests": 5,
-      "success_rate": 0.0,
-      "avg_latency_ms": 37440,
-      "p90_latency_ms": 95734,
+      "model": "mimo-v2.5",
+      "requests": 4,
+      "success_rate": 0.5,
+      "avg_latency_ms": 3697,
+      "p90_latency_ms": 8157,
+      "avg_tokens": 156
+    },
+    {
+      "model": "space-bunny-free",
+      "requests": 4,
+      "success_rate": 1.0,
+      "avg_latency_ms": 3955,
+      "p90_latency_ms": 8232,
       "avg_tokens": 0
     },
     {
-      "model": "nvidia/nemotron-3.5-lightning:free",
-      "requests": 2,
-      "success_rate": 0.0,
-      "avg_latency_ms": 30318,
-      "p90_latency_ms": 54234,
-      "avg_tokens": 0
+      "model": "dots-studio/dots-3-note-preview:free",
+      "requests": 3,
+      "success_rate": 1.0,
+      "avg_latency_ms": 2092,
+      "p90_latency_ms": 2313,
+      "avg_tokens": 55
     },
     {
-      "model": "nvidia/nemotron-3-super-120b-a12b:free",
-      "requests": 1,
-      "success_rate": 0.0,
-      "avg_latency_ms": 89993,
-      "p90_latency_ms": 89993,
-      "avg_tokens": 0
+      "model": "meituan/longcat-2.0:free",
+      "requests": 3,
+      "success_rate": 0.333,
+      "avg_latency_ms": 1855,
+      "p90_latency_ms": 3321,
+      "avg_tokens": 5
     },
     {
-      "model": "minimax-m3",
+      "model": "mimo-v2.6-flash",
       "requests": 1,
       "success_rate": 1.0,
-      "avg_latency_ms": 6539,
-      "p90_latency_ms": 6539,
-      "avg_tokens": 348
+      "avg_latency_ms": 43094,
+      "p90_latency_ms": 43094,
+      "avg_tokens": 232
     },
     {
-      "model": "cohere/north-mini-code:free",
+      "model": "mimo-v2.6-pro",
       "requests": 1,
-      "success_rate": 0.0,
-      "avg_latency_ms": 89992,
-      "p90_latency_ms": 89992,
-      "avg_tokens": 0
-    },
-    {
-      "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
-      "requests": 1,
-      "success_rate": 0.0,
-      "avg_latency_ms": 89994,
-      "p90_latency_ms": 89994,
-      "avg_tokens": 0
+      "success_rate": 1.0,
+      "avg_latency_ms": 15329,
+      "p90_latency_ms": 15329,
+      "avg_tokens": 272
     }
   ],
   "tasks": [
     {
       "task": "general",
-      "requests": 68395
+      "requests": 29153
     }
   ],
   "auto_pool": [
     {
-      "model": "sensenova-6.8-flash-lite",
-      "requests": 11097,
-      "success_rate": 0.445,
-      "avg_latency_ms": 6571
+      "model": "deepseek-v4-flash",
+      "requests": 11146,
+      "success_rate": 0.923,
+      "avg_latency_ms": 2333
     },
     {
       "model": "glm-5.2",
-      "requests": 1305,
-      "success_rate": 0.582,
-      "avg_latency_ms": 4174
+      "requests": 2087,
+      "success_rate": 0.993,
+      "avg_latency_ms": 1514
     },
     {
-      "model": "minimaxai/minimax-m3",
-      "requests": 6836,
-      "success_rate": 0.0,
-      "avg_latency_ms": 780
-    },
-    {
-      "model": "deepseek-v4-flash",
-      "requests": 9027,
-      "success_rate": 0.377,
-      "avg_latency_ms": 2779
+      "model": "sensenova-6.8-flash-lite",
+      "requests": 11543,
+      "success_rate": 0.934,
+      "avg_latency_ms": 4006
     }
   ]
 }

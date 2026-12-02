@@ -70,6 +70,8 @@ func mod1RoleOf(channelID string) string {
 	rest := strings.TrimPrefix(id, "mod1-")
 	rest = strings.TrimSuffix(rest, "-x5")
 	rest = strings.TrimSuffix(rest, "-bai")
+	rest = strings.TrimSuffix(rest, "-zen")
+	rest = strings.TrimSuffix(rest, "-k3")
 	return rest
 }
 
@@ -219,9 +221,9 @@ func (m *mod1Scorer) UpdateChannels(p *providers.Registry) {
 
 func mod1KnownChannels() []string {
 	roles := []string{"arch", "build", "craft", "scout"}
-	out := make([]string, 0, len(roles)*2)
+	out := make([]string, 0, len(roles)*4)
 	for _, r := range roles {
-		out = append(out, "mod1-"+r, "mod1-"+r+"-x5", "mod1-"+r+"-bai")
+		out = append(out, "mod1-"+r, "mod1-"+r+"-x5", "mod1-"+r+"-bai", "mod1-"+r+"-zen", "mod1-"+r+"-k3")
 	}
 	return out
 }

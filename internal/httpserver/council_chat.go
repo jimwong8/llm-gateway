@@ -391,6 +391,74 @@ func councilSalvageableTruncation(text string) bool {
 	return utf8.RuneCountInString(strings.TrimSpace(text)) >= councilTruncatedMinRunes
 }
 
+// councilLooksLikeBillingError reports whether an upstream answered with a
+// BILLING/QUOTA error body instead of a completion. Aggregator relays have
+// been observed returning HTTP 200 with text such as "Your quota is
+// exhausted... USDT balance"; accepting it made the whole council reply with
+// an upstream invoice (measured 2026-11-22, channel mod1-build-x5).
+func councilLooksLikeBillingError(s string) bool {
+	t := strings.ToLower(strings.TrimSpace(s))
+	if t == "" {
+		return false
+	}
+	for _, p := range []string{"your quota", "api key status", "usdt balance",
+		"rate limit exceeded", "insufficient_balance", "free-models-per-day"} {
+		if strings.HasPrefix(t, p) {
+			return true
+		}
+	}
+	// Marker-pair fallback, only for SHORT invoice-shaped fragments. A real
+	// answer may legitimately discuss quotas and balances, so a bare
+	// "quota"+"balance" pair in a full sentence is not enough.
+	if utf8.RuneCountInString(t) >= 300 {
+		return false
+	}
+	if strings.Contains(t, "usdt") {
+		return true
+	}
+	if strings.Contains(t, "quota") || strings.Contains(t, "balance") {
+		for _, k := range []string{"exhausted", "exceeded", "insufficient", "depleted", "-0.0"} {
+			if strings.Contains(t, k) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// councilLooksLikeReasoningLeak reports whether a candidate's text is its own
+// internal planning rather than an answer. Reasoning models asked to work
+// through a request emit "We need ... / I'll start by ..." as their visible
+// output; showing that to the user is strictly worse than showing another
+// candidate's real answer.
+func councilLooksLikeReasoningLeak(s string) bool {
+	t := strings.TrimSpace(s)
+	if t == "" || utf8.RuneCountInString(t) > 6000 {
+		return false
+	}
+	low := strings.ToLower(t)
+	for _, p := range []string{"we need ", "we need to", "i'll start", "i will start",
+		"let me start", "the user wants", "the user has", "as an ai",
+		"first, i'll", "my approach", "step 1: explore"} {
+		if strings.HasPrefix(low, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// councilAnswerDefect ranks a no-synthesis fallback answer: 0 = clean answer,
+// 1 = relay billing-error body, 2 = leaked internal reasoning. Ordering only.
+func councilAnswerDefect(a councilAnswer) int {
+	switch {
+	case councilLooksLikeBillingError(a.Content):
+		return 1
+	case councilLooksLikeReasoningLeak(a.Content):
+		return 2
+	}
+	return 0
+}
+
 // councilModelBehaviourErrors are the failure labels the council ITSELF assigns
 // when the model did answer but the answer was unusable. They are the only
 // failures that say something about the model.
@@ -737,6 +805,75 @@ const councilTriageMaxTokens = 20
 // stops paying for the extra copies of the conversation.
 const councilMaxCtxCharsDefault = 60000
 
+// councilModelUniverse returns the hard candidate universe for council runs.
+// A non-empty COUNCIL_CANDIDATES value is the operator's explicit whitelist
+// override. When it is empty, council candidates are selected only from the
+// AUTO model pool. The historical defaults are used only if both are empty.
+func councilModelUniverse(candidateOverride, autoPool string) []string {
+	if strings.TrimSpace(candidateOverride) != "" {
+		return splitAndTrim(candidateOverride)
+	}
+	// The config value is normally populated from DEFAULT_MODEL_POOL, but the
+	// server is also constructed from partial config copies in some paths.
+	// Read the process environment as a second source so council can never
+	// silently fall back to the historical hardcoded candidate list while AUTO
+	// is running on a different pool.
+	if strings.TrimSpace(autoPool) == "" {
+		autoPool = os.Getenv("DEFAULT_MODEL_POOL")
+	}
+	if strings.TrimSpace(autoPool) != "" {
+		return splitAndTrim(autoPool)
+	}
+	return splitAndTrim(councilDefaultCandidatesEnv)
+}
+
+func councilModelSet(models []string) map[string]bool {
+	out := make(map[string]bool, len(models))
+	for _, model := range models {
+		if model = strings.TrimSpace(model); model != "" {
+			out[model] = true
+		}
+	}
+	return out
+}
+
+func councilModelsFromUniverse(models []string, candidateOverride, autoPool string) []string {
+	allowed := councilModelSet(councilModelUniverse(candidateOverride, autoPool))
+	out := make([]string, 0, len(models))
+	seen := make(map[string]bool, len(models))
+	for _, model := range models {
+		model = strings.TrimSpace(model)
+		if model == "" || seen[model] || !allowed[model] {
+			continue
+		}
+		seen[model] = true
+		out = append(out, model)
+	}
+	return out
+}
+
+func councilModelInUniverse(model, candidateOverride, autoPool string) bool {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return false
+	}
+	return councilModelSet(councilModelUniverse(candidateOverride, autoPool))[model]
+}
+
+func councilPickAllowedModel(preferred, fallback, candidateOverride, autoPool string) string {
+	if councilModelInUniverse(preferred, candidateOverride, autoPool) {
+		return strings.TrimSpace(preferred)
+	}
+	if councilModelInUniverse(fallback, candidateOverride, autoPool) {
+		return strings.TrimSpace(fallback)
+	}
+	universe := councilModelUniverse(candidateOverride, autoPool)
+	if len(universe) > 0 {
+		return universe[0]
+	}
+	return ""
+}
+
 // shouldTriageCouncil decides whether a request is simple enough to skip the
 // multi-model council and answer with the single strongest candidate directly.
 // Triage heuristic (Pyramid MoA): short prompt AND small max_tokens => likely a
@@ -747,7 +884,7 @@ func shouldTriageCouncil(s *Server, req providers.ChatCompletionRequest) bool {
 	if !s.cfg.CouncilTriageEnabled {
 		return false
 	}
-	if strings.TrimSpace(s.cfg.CouncilCandidates) == "" {
+	if len(councilModelUniverse(s.cfg.CouncilCandidates, s.cfg.DefaultModelPool)) == 0 {
 		return false
 	}
 	// A long conversation is where the council costs the most and helps the
@@ -839,13 +976,15 @@ func shouldTriageCouncil(s *Server, req providers.ChatCompletionRequest) bool {
 }
 
 func (s *Server) chatCompletionsCouncilTriage(w http.ResponseWriter, r *http.Request, req providers.ChatCompletionRequest, requestID string) {
-	// Triage model = configured strong candidate to override, else first candidate.
+	// Triage model = configured strong candidate if it is inside the effective
+	// council universe; otherwise use the first allowed model.
+	universe := councilModelUniverse(s.cfg.CouncilCandidates, s.cfg.DefaultModelPool)
 	triageModel := strings.TrimSpace(s.cfg.CouncilTriageModel)
-	if triageModel == "" {
-		parts := strings.Split(s.cfg.CouncilCandidates, ",")
-		if len(parts) > 0 {
-			triageModel = strings.TrimSpace(parts[0])
-		}
+	if !councilModelInUniverse(triageModel, s.cfg.CouncilCandidates, s.cfg.DefaultModelPool) {
+		triageModel = ""
+	}
+	if triageModel == "" && len(universe) > 0 {
+		triageModel = universe[0]
 	}
 	if triageModel == "" {
 		// fallback to normal council
@@ -957,21 +1096,22 @@ func (s *Server) chatCompletionsCouncilTriage(w http.ResponseWriter, r *http.Req
 func (s *Server) chatCompletionsCouncil(w http.ResponseWriter, r *http.Request, req providers.ChatCompletionRequest, requestID string) {
 	started := time.Now()
 
-	// ---- Phase 0: resolve candidates (config/env override supported) ----
-	candidates := []string{"deepseek-flash", "glm-5.2", "qwen3.8-flash"}
-	if v := strings.TrimSpace(s.cfg.CouncilCandidates); v != "" {
-		parts := strings.Split(v, ",")
-		candidates = make([]string, 0, len(parts))
-		for _, p := range parts {
-			if p = strings.TrimSpace(p); p != "" {
-				candidates = append(candidates, p)
-			}
-		}
-	}
-	synth := councilDefaultSynthesizerEnv
-	if v := strings.TrimSpace(s.cfg.CouncilSynthesizer); v != "" {
-		synth = v
-	}
+	// ---- Phase 0: resolve candidates from the effective universe ----
+	// A non-empty COUNCIL_CANDIDATES is an explicit operator whitelist.
+	// Otherwise the candidate universe is exactly the AUTO model pool.
+	candidates := councilModelUniverse(s.cfg.CouncilCandidates, s.cfg.DefaultModelPool)
+	slog.Info("council candidate universe",
+		"override", s.cfg.CouncilCandidates,
+		"config_pool", s.cfg.DefaultModelPool,
+		"env_pool", os.Getenv("DEFAULT_MODEL_POOL"),
+		"candidates", candidates,
+	)
+	synth := councilPickAllowedModel(
+		s.cfg.CouncilSynthesizer,
+		councilDefaultSynthesizerEnv,
+		s.cfg.CouncilCandidates,
+		s.cfg.DefaultModelPool,
+	)
 
 	// Self-learning: when the learner has enough evidence, the candidate set is
 	// chosen from learned per-task-bucket quality profiles instead of the static
@@ -1114,9 +1254,17 @@ func (s *Server) chatCompletionsCouncil(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	if len(usable) < councilMinAnswers {
-		// Degraded: single best answer pass-through (fastest usable one).
+		// Degraded: single best answer pass-through. Rank defects FIRST: a
+		// relay billing body or a candidate's leaked reasoning must never be
+		// shown while a real answer exists, even if the junk is faster.
 		degraded = true
-		sort.Slice(usable, func(a, b int) bool { return usable[a].LatencyMS < usable[b].LatencyMS })
+		sort.SliceStable(usable, func(a, b int) bool {
+			da, db := councilAnswerDefect(usable[a]), councilAnswerDefect(usable[b])
+			if da != db {
+				return da < db
+			}
+			return usable[a].LatencyMS < usable[b].LatencyMS
+		})
 	}
 
 	// Build the final answer content.
@@ -1205,7 +1353,11 @@ func (s *Server) chatCompletionsCouncil(w http.ResponseWriter, r *http.Request, 
 		// the fan-out, so their availability, not their quality, is what
 		// matters here.
 		synthChain := []string{synth}
-		for _, m := range councilSynthFallbackModels() {
+		for _, m := range councilModelsFromUniverse(
+			councilSynthFallbackModels(),
+			s.cfg.CouncilCandidates,
+			s.cfg.DefaultModelPool,
+		) {
 			if m != synth {
 				synthChain = append(synthChain, m)
 			}
@@ -1242,6 +1394,15 @@ func (s *Server) chatCompletionsCouncil(w http.ResponseWriter, r *http.Request, 
 				if strings.TrimSpace(synthContent) == "" {
 					synthContent = resp.Choices[0].Message.ReasoningContent
 				}
+				// A relay may answer HTTP 200 with a billing-error body.
+				// Accepting it once returned an upstream invoice as the
+				// council's final answer; treat it as a failed attempt so the
+				// chain moves on to the next synthesizer.
+				if councilLooksLikeBillingError(synthContent) {
+					slog.Warn("council synthesizer rejected billing-error body",
+						"model", cand, "channel", channel)
+					synthContent = ""
+				}
 			}
 			if err == nil && strings.TrimSpace(synthContent) != "" {
 				synth = cand
@@ -1254,8 +1415,16 @@ func (s *Server) chatCompletionsCouncil(w http.ResponseWriter, r *http.Request, 
 			synthChannel = channel
 			synthModelUsed = synth
 		} else {
-			// Synthesis failed: fall back to the longest usable answer.
-			sort.Slice(usable, func(a, b int) bool { return len(usable[a].Content) > len(usable[b].Content) })
+			// Synthesis failed: fall back to the best usable answer. Defects
+			// outrank length — raw reasoning or a billing body is worse than a
+			// shorter real answer.
+			sort.SliceStable(usable, func(a, b int) bool {
+				da, db := councilAnswerDefect(usable[a]), councilAnswerDefect(usable[b])
+				if da != db {
+					return da < db
+				}
+				return len(usable[a].Content) > len(usable[b].Content)
+			})
 			finalContent = usable[0].Content
 			synthChannel = usable[0].Channel
 			degraded = true

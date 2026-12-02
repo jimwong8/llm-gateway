@@ -90,19 +90,19 @@ func TestClassifyTask(t *testing.T) {
 		},
 		{
 			req: providers.ChatCompletionRequest{
-				Messages: []providers.ChatMessage{{Content: "help me write a python script"}},
+				Messages: []providers.ChatMessage{{Role: "user", Content: "help me write a python script"}},
 			},
 			want: "code",
 		},
 		{
 			req: providers.ChatCompletionRequest{
-				Messages: []providers.ChatMessage{{Content: "analyze this report"}},
+				Messages: []providers.ChatMessage{{Role: "user", Content: "analyze this report"}},
 			},
 			want: "analysis",
 		},
 		{
 			req: providers.ChatCompletionRequest{
-				Messages: []providers.ChatMessage{{Content: "hello"}},
+				Messages: []providers.ChatMessage{{Role: "user", Content: "hello"}},
 			},
 			want: "general",
 		},
@@ -167,6 +167,7 @@ func TestRouter_Decide_RouteAbilities(t *testing.T) {
 
 func TestRouter_Decide_LegacyRouting_UnchangedWithoutControlPlaneConfig(t *testing.T) {
 	r := New("default-prov", "default-model")
+	r.RegisterProductionModel("deepseek-coder", "mock-code", "code", "legacy code route target")
 
 	decision := r.Decide(providers.ChatCompletionRequest{
 		RouteMode: "auto",
@@ -190,6 +191,7 @@ func TestRouter_Decide_LegacyRouting_UnchangedWithoutControlPlaneConfig(t *testi
 
 func TestRouter_Decide_ExplicitChannel_UnknownFallsBackToLegacy(t *testing.T) {
 	r := New("default-prov", "default-model")
+	r.RegisterProductionModel("deepseek-coder", "mock-code", "code", "legacy code route target")
 
 	decision := r.Decide(providers.ChatCompletionRequest{
 		RouteMode:    "auto",
@@ -211,6 +213,7 @@ func TestRouter_Decide_ExplicitChannel_UnknownFallsBackToLegacy(t *testing.T) {
 
 func TestRouter_Decide_ExplicitAbility_UnknownFallsBackToLegacy(t *testing.T) {
 	r := New("default-prov", "default-model")
+	r.RegisterProductionModel("deepseek-coder", "mock-code", "code", "legacy code route target")
 
 	decision := r.Decide(providers.ChatCompletionRequest{
 		RouteMode:      "auto",

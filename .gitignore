@@ -30,3 +30,15 @@ web/admin/dist/
 instances/*/\.env
 web/admin/test-results/
 cli
+
+# Build artifacts and local backups - never commit
+/llm-gateway
+/llm-gateway-test
+/llm-gateway.*
+/server_main
+/httpserver.test
+/lzma
+*.dirty-*
+/builds/
+/backups/
+/web-admin-dist/

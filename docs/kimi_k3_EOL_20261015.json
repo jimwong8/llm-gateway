@@ -1,0 +1,13 @@
+{
+  "ts_checked": "2026-10-25T05:35:00Z",
+  "model": "moonshotai/kimi-k3",
+  "provider": "NVIDIA NIM (integrate.api.nvidia.com)",
+  "verdict": "END_OF_LIFE — permanently retired upstream",
+  "http_code": 410,
+  "upstream_body": "The model 'moonshotai/kimi-k3' has reached its end of life on 2026-10-15T08:00:00Z and is no longer available.",
+  "probe_channel": "nvidia-nim-key-01",
+  "probe_path": "17号机 -> 代理 10.100.1.110:7893 -> integrate.api.nvidia.com",
+  "trigger_file_present": false,
+  "action_taken": "removed dead root cron */5 kimi_k3_monitor.sh (script already deleted 2026-09-27); hourly trigger-check cron retained; root crontab backed up to docs/root_crontab_bak_20261025_133412.txt",
+  "conclusion": "kimi-k3 不可能恢复，监控与准入流程作废；AUTO 1M 池不再考虑该模型"
+}

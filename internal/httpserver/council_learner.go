@@ -87,6 +87,11 @@ type councilLearner struct {
 	// constrain selection (that is pinnedCandidates' job) — the prober uses it
 	// to spend its budget on the models the council actually runs.
 	staticCandidates []string
+	// allowedModels is the hard universe for learned council selection. When
+	// empty, tests or legacy callers remain unconstrained. When set, neither
+	// candidate selection, synthesizer selection, nor probe targeting may use
+	// a model outside it.
+	allowedModels map[string]bool
 	// isAvailable reports whether a model currently has a usable channel in the
 	// live registry. Learned selection must never pick a model that was taken
 	// offline — that is exactly the churn case the learner exists to survive.
@@ -523,6 +528,16 @@ func (l *councilLearner) observe(model string, bucket councilTaskBucket, ok bool
 	})
 }
 
+// modelAllowed reports whether a model may be used for learned council
+// selection. An empty allow-list is the legacy/test path, where the caller has
+// not installed a hard universe.
+func (l *councilLearner) modelAllowed(model string) bool {
+	if len(l.allowedModels) == 0 {
+		return true
+	}
+	return l.allowedModels[strings.TrimSpace(model)]
+}
+
 // selectCandidates returns the candidate models to fan out for a bucket.
 // Learned selection only takes over when enough observations exist AND the
 // learned set differs from the pinned set. Explicit pins always win so an
@@ -534,7 +549,15 @@ func (l *councilLearner) selectCandidates(bucket councilTaskBucket, fallback []s
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	if len(l.pinnedCandidates) > 0 {
-		return l.pinnedCandidates
+		filtered := make([]string, 0, len(l.pinnedCandidates))
+		for _, m := range l.pinnedCandidates {
+			if l.modelAllowed(m) {
+				filtered = append(filtered, m)
+			}
+		}
+		if len(filtered) > 0 {
+			return filtered
+		}
 	}
 	staticSet := map[string]bool{}
 	for _, m := range fallback {
@@ -548,6 +571,9 @@ func (l *councilLearner) selectCandidates(bucket councilTaskBucket, fallback []s
 	}
 	var cands []scored
 	for m, buckets := range l.profiles {
+		if !l.modelAllowed(m) {
+			continue
+		}
 		p, ok := buckets[bucket]
 		// A bucket-level profile counts on its OWN council evidence even when its
 		// global observation count is small: bucket profiles are only ever fed
@@ -589,7 +615,16 @@ func (l *councilLearner) selectCandidates(bucket councilTaskBucket, fallback []s
 		cands = append(cands, scored{model: m, score: cur, obs: p.Observations, inStatic: staticSet[m]})
 	}
 	if len(cands) == 0 {
-		return fallback
+		if len(l.allowedModels) == 0 {
+			return fallback
+		}
+		allowedFallback := make([]string, 0, len(fallback))
+		for _, m := range fallback {
+			if l.modelAllowed(m) {
+				allowedFallback = append(allowedFallback, m)
+			}
+		}
+		return allowedFallback
 	}
 	// Prefer candidates that are both learned-good AND part of the operator's
 	// static set: those are the ones already proven to work in this council.
@@ -656,6 +691,9 @@ func (l *councilLearner) selectCandidates(bucket councilTaskBucket, fallback []s
 			if len(out) >= minSeats {
 				break
 			}
+			if !l.modelAllowed(m) {
+				continue
+			}
 			if seenFamily[councilModelFamily(m)] {
 				continue
 			}
@@ -675,7 +713,16 @@ func (l *councilLearner) selectCandidates(bucket councilTaskBucket, fallback []s
 	// provides. The real single point is the SYNTHESIZER, and
 	// COUNCIL_SYNTH_FALLBACK_MODELS covers it.
 	if len(out) == 0 {
-		return fallback
+		if len(l.allowedModels) == 0 {
+			return fallback
+		}
+		allowedFallback := make([]string, 0, len(fallback))
+		for _, m := range fallback {
+			if l.modelAllowed(m) {
+				allowedFallback = append(allowedFallback, m)
+			}
+		}
+		return allowedFallback
 	}
 	return out
 }
@@ -746,7 +793,7 @@ func (l *councilLearner) synthModel(bucket councilTaskBucket, fallback string) s
 	if !l.enabled {
 		return fallback
 	}
-	if l.pinnedSynth != "" {
+	if l.pinnedSynth != "" && l.modelAllowed(l.pinnedSynth) {
 		return l.pinnedSynth
 	}
 	l.mu.RLock()
@@ -754,6 +801,9 @@ func (l *councilLearner) synthModel(bucket councilTaskBucket, fallback string) s
 	best := ""
 	bestScore := 0.0
 	for m, buckets := range l.profiles {
+		if !l.modelAllowed(m) {
+			continue
+		}
 		p, ok := buckets[bucket]
 		hasBucketEvidence := ok && p.CouncilObservations >= councilMinCouncilObservations
 		if !ok || (!hasBucketEvidence && p.Observations < councilMinObservations) {
@@ -777,6 +827,9 @@ func (l *councilLearner) synthModel(bucket councilTaskBucket, fallback string) s
 		}
 	}
 	if best == "" {
+		if !l.modelAllowed(fallback) {
+			return ""
+		}
 		return fallback
 	}
 	return best
@@ -1191,6 +1244,9 @@ func (l *councilLearner) learnedCouncilModels(minScore float64) []string {
 	defer l.mu.RUnlock()
 	var out []string
 	for m, buckets := range l.profiles {
+		if !l.modelAllowed(m) {
+			continue
+		}
 		best := 0.0
 		for _, p := range buckets {
 			if p.Observations >= councilMinObservations && p.Score > best {

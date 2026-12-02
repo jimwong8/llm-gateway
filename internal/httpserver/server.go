@@ -125,9 +125,10 @@ func New(cfg config.Config, registry *providers.Registry, redisCache cache.L1Cac
 			// and emit a stable structure, which is a structural role rather than
 			// a learned one. The CANDIDATES are what the learner selects, so the
 			// council keeps its capability when the models underneath are swapped.
-			// The operator-approved candidate set: the prober spends its budget
-			// on these models, and the learner prefers them when ranking.
-			staticCandidates := splitAndTrim(cfg.CouncilCandidates)
+			// The effective candidate universe is the explicit
+			// COUNCIL_CANDIDATES whitelist when configured; otherwise it is
+			// exactly the AUTO model pool. The learner must never escape it.
+			staticCandidates := councilModelUniverse(cfg.CouncilCandidates, cfg.DefaultModelPool)
 			// The synthesizer must come from the configuration, not a literal:
 			// COUNCIL_SYNTHESIZER was documented and set in .env but the
 			// learner pinned "kimi-k3" here, so changing the environment
@@ -135,10 +136,12 @@ func New(cfg config.Config, registry *providers.Registry, redisCache cache.L1Cac
 			// configurable while it was not. The synthesizer is the single
 			// biggest lever on both latency and answer quality, so it has to
 			// be genuinely configurable.
-			pinnedSynth := strings.TrimSpace(cfg.CouncilSynthesizer)
-			if pinnedSynth == "" {
-				pinnedSynth = councilDefaultSynthesizerEnv
-			}
+			pinnedSynth := councilPickAllowedModel(
+				cfg.CouncilSynthesizer,
+				councilDefaultSynthesizerEnv,
+				cfg.CouncilCandidates,
+				cfg.DefaultModelPool,
+			)
 			s.councilLearner = newCouncilLearner(db, nil, pinnedSynth, true, func(model string) bool {
 				if registry == nil {
 					return true
@@ -147,6 +150,7 @@ func New(cfg config.Config, registry *providers.Registry, redisCache cache.L1Cac
 				return ok
 			})
 			s.councilLearner.staticCandidates = staticCandidates
+			s.councilLearner.allowedModels = councilModelSet(staticCandidates)
 			s.councilLearner.refreshProfiles(context.Background())
 		} else {
 			slog.Warn("council learner disabled: db open failed", "err", err)
@@ -2103,9 +2107,6 @@ func (s *Server) models(w http.ResponseWriter, _ *http.Request) {
 		}
 		data = append(data, row)
 	}
-	// AUTO is a virtual router model: each request picks a concrete upstream
-	// model, but clients that discover models via /v1/models must see it too.
-	data = append(data, map[string]any{"id": "AUTO", "object": "model", "owned_by": "gateway", "task": "general", "description": "automatic routing across the active model pool"})
 	// Virtual orchestrator models served inline (not via router channels).
 	data = append(data, map[string]any{"id": "council", "object": "model", "owned_by": "gateway", "task": "general", "description": "multi-model parallel consensus (3 family-diverse models + synthesis)"})
 	data = append(data, map[string]any{"id": "modc", "object": "model", "owned_by": "gateway", "task": "general", "description": "multi-model parallel consensus (3 family-diverse models + synthesis)"})

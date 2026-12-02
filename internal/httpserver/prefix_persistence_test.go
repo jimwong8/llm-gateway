@@ -3,7 +3,6 @@ package httpserver
 import (
 	"testing"
 
-	"llm-gateway/gateway/internal/billing"
 	"llm-gateway/gateway/internal/providers"
 	"llm-gateway/gateway/internal/router"
 )
@@ -14,10 +13,4 @@ func TestBuildUsageEvent_PersistsPrefixFamilyAndMissReason(t *testing.T) {
 	if ev.PrefixFamily != "pf1_test" || ev.CacheMissReason != "prefix_changed" {
 		t.Fatal("cache metadata fields not persisted")
 	}
-	return
-	ev.CacheMissReason = "prefix_changed"
-	if ev.PrefixFamily != "pf1_test" || ev.CacheMissReason != "prefix_changed" {
-		t.Fatal("cache metadata fields unavailable")
-	}
-	_ = billing.UsageEvent{}
 }

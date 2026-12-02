@@ -151,7 +151,7 @@ func scoreCandidates(models []ModelProfile, targetTask string) []CandidateScore 
 			taskBoost = 1.0
 			reason = "task-based routing matched model capability"
 		}
-		total := item.Capability*0.45*taskBoost + item.CostScore*0.20 + item.LatencyScore*0.15 + item.HealthScore*0.20
+		total := item.Capability*0.35*taskBoost + item.CostScore*0.20 + item.LatencyScore*0.25 + item.HealthScore*0.20
 		scores = append(scores, CandidateScore{Model: item.ID, Provider: item.Provider, Task: item.Task, TotalScore: total, Reason: reason})
 	}
 	sort.Slice(scores, func(i, j int) bool { return scores[i].TotalScore > scores[j].TotalScore })

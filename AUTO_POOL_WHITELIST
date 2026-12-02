@@ -1,0 +1,9 @@
+# AUTO 池白名单 — 这些模型永远保留在 DEFAULT_MODEL_POOL 里
+# 用途：sync-auto-pool.sh 每次改池时自动合并，收缩池不会误删它们
+# 维护：新增 sensenova 模型时在此添加一行
+#
+# 来源：SenseNova provider（token.sensenova.cn）
+sensenova-6.8-flash-lite
+deepseek-v4-flash
+glm-5.2
+kimi-k3

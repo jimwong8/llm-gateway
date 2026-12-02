@@ -149,7 +149,11 @@ func Load() Config {
 		LongContextWorkerReaderTopK:    getenvInt("LONG_CONTEXT_WORKER_READER_TOP_K", 16),
 		LongContextWorkers:             getenvInt("LONG_CONTEXT_WORKERS", 0),
 		LongContextWorkerChannels:      getenv("LONG_CONTEXT_WORKER_CHANNELS", ""),
-		CouncilCandidates:              getenv("COUNCIL_CANDIDATES", "deepseek-flash,glm-5.2,qwen3.8-flash"),
+		// An empty COUNCIL_CANDIDATES must mean "follow the AUTO pool".
+		// Defaulting to the 2026-09 hardcoded trio made a cleared whitelist
+		// silently route council to dead models even though DEFAULT_MODEL_POOL
+		// was correctly configured.
+		CouncilCandidates: getenv("COUNCIL_CANDIDATES", ""),
 		// The cascade settings were declared on the struct and never
 		// assigned in Load(), so CascadeSmallModel, CascadeJudgeModel,
 		// CascadeBigModel and CascadeThreshold were dead fields and every

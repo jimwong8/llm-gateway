@@ -859,8 +859,15 @@ CREATE INDEX IF NOT EXISTS idx_channels_provider ON channels(provider);
 func (s *Store) ListChannels(ctx context.Context) ([]ChannelRow, error) {
 	s.ensureChannelsSchema(ctx)
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, name, provider, base_url, api_key, priority, weight, models, tags, notes, status, latency_ms, total_requests, created_at, updated_at
-FROM channels ORDER BY created_at DESC`)
+SELECT c.id, c.name, c.provider, c.base_url, c.api_key, c.priority, c.weight, c.models, c.tags, c.notes, c.status,
+       COALESCE((SELECT ROUND(AVG(u.latency_ms))::int FROM usage_events u
+                  WHERE u.route_channel = c.id AND u.success
+                    AND u.created_at > NOW() - INTERVAL '1 hour'),
+                (SELECT ROUND(AVG(u.latency_ms))::int FROM usage_events u
+                  WHERE u.route_channel = c.id AND u.success
+                    AND u.created_at > NOW() - INTERVAL '24 hours'), 0) AS latency_ms,
+       c.total_requests, c.created_at, c.updated_at
+FROM channels c ORDER BY c.created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -880,8 +887,15 @@ func (s *Store) GetChannel(ctx context.Context, id string) (*ChannelRow, error) 
 	s.ensureChannelsSchema(ctx)
 	var c ChannelRow
 	err := s.db.QueryRowContext(ctx, `
-SELECT id, name, provider, base_url, api_key, priority, weight, models, tags, notes, status, latency_ms, total_requests, created_at, updated_at
-FROM channels WHERE id=$1`, id).Scan(&c.ID, &c.Name, &c.Provider, &c.BaseURL, &c.APIKey, &c.Priority, &c.Weight, pq.Array(&c.Models), pq.Array(&c.Tags), &c.Notes, &c.Status, &c.LatencyMs, &c.TotalRequests, &c.CreatedAt, &c.UpdatedAt)
+SELECT c.id, c.name, c.provider, c.base_url, c.api_key, c.priority, c.weight, c.models, c.tags, c.notes, c.status,
+       COALESCE((SELECT ROUND(AVG(u.latency_ms))::int FROM usage_events u
+                  WHERE u.route_channel = c.id AND u.success
+                    AND u.created_at > NOW() - INTERVAL '1 hour'),
+                (SELECT ROUND(AVG(u.latency_ms))::int FROM usage_events u
+                  WHERE u.route_channel = c.id AND u.success
+                    AND u.created_at > NOW() - INTERVAL '24 hours'), 0) AS latency_ms,
+       c.total_requests, c.created_at, c.updated_at
+FROM channels c WHERE c.id=$1`, id).Scan(&c.ID, &c.Name, &c.Provider, &c.BaseURL, &c.APIKey, &c.Priority, &c.Weight, pq.Array(&c.Models), pq.Array(&c.Tags), &c.Notes, &c.Status, &c.LatencyMs, &c.TotalRequests, &c.CreatedAt, &c.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -975,6 +989,23 @@ func (s *Store) BatchUpdateChannelsStatus(ctx context.Context, ids []string, sta
 	}
 	_, err := s.db.ExecContext(ctx, `UPDATE channels SET status=$1, updated_at=NOW() WHERE id = ANY($2)`, status, pq.Array(ids))
 	return err
+}
+
+// ChannelSignature returns a cheap fingerprint of the ACTIVE channel set
+// (count + newest updated_at). The gateway's reconcile loop compares it every
+// CHANNEL_RECONCILE_SEC and only hot-reloads channels when it changes, so
+// health-checker freeze/unfreeze and console edits take effect without a
+// restart while idle periods cost a single indexed query.
+func (s *Store) ChannelSignature(ctx context.Context) (string, error) {
+	s.ensureChannelsSchema(ctx)
+	var sig string
+	err := s.db.QueryRowContext(ctx, `
+SELECT COUNT(*)::text || ':' || COALESCE(TO_CHAR(MAX(updated_at), 'YYYYMMDDHH24MISSUS'), '0')
+FROM channels WHERE lower(status) = 'active'`).Scan(&sig)
+	if err != nil {
+		return "", err
+	}
+	return sig, nil
 }
 
 func (s *Store) TestChannel(ctx context.Context, id string) (map[string]any, error) {

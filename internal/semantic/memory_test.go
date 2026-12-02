@@ -25,10 +25,12 @@ func TestMemoryL2CacheUpsertAndSearch(t *testing.T) {
 	response.Choices = []struct {
 		Index   int `json:"index"`
 		Message struct {
-			Role             string `json:"role"`
-			Content          string `json:"content"`
-			Reasoning        string `json:"reasoning,omitempty"`
-			ReasoningContent string `json:"reasoning_content,omitempty"`
+			Role             string                   `json:"role"`
+			Content          string                   `json:"content"`
+			Reasoning        string                   `json:"reasoning,omitempty"`
+			ReasoningContent string                   `json:"reasoning_content,omitempty"`
+			ToolCallID       string                   `json:"tool_call_id,omitempty"`
+			ToolCalls        []providers.ChatToolCall `json:"tool_calls,omitempty"`
 		} `json:"message"`
 		FinishReason string `json:"finish_reason"`
 	}{{Index: 0, FinishReason: "stop"}}
