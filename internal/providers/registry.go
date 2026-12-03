@@ -62,6 +62,9 @@ type Registry struct {
 	budgetSpan         time.Duration
 	budgetPrefixes     []string
 	budgetEnv          string
+	dailyMu            sync.Mutex
+	dailyCounts        map[string]int
+	modelCaps          map[string]int
 }
 
 // channelBudget tracks one rolling window of upstream calls for a single
@@ -98,6 +101,8 @@ func NewRegistry(cfg config.Config, fallback Provider, items ...Provider) *Regis
 		budgetCalls:        envIntDefault("GATEWAY_CHANNEL_5H_BUDGET", 0),
 		budgetSpan:         5 * time.Hour,
 		budgetPrefixes:     envListDefault("GATEWAY_CHANNEL_5H_BUDGET_PREFIXES", "sensenova-"),
+		dailyCounts:        dailyCountsInit(),
+		modelCaps:          dailyCapEnv(),
 		budgetEnv:          os.Getenv("GATEWAY_CHANNEL_5H_BUDGET"),
 		localGates:         map[string]*channelGate{},
 	}
@@ -973,6 +978,9 @@ func (r *Registry) ChatCompletionStream(ctx context.Context, providerName string
 }
 
 func (r *Registry) ChatCompletionStreamOnModel(ctx context.Context, model string, req ChatCompletionRequest) (io.ReadCloser, string, error) {
+	if r.modelDailyCapReached(model) {
+		return nil, "", r.modelDailyCapError(model)
+	}
 	var lastErr error
 	seen := map[string]bool{}
 	for attempt := 0; attempt < 8; attempt++ {
@@ -986,6 +994,8 @@ func (r *Registry) ChatCompletionStreamOnModel(ctx context.Context, model string
 		seen[channel] = true
 		stream, err := r.ChatCompletionStreamOnChannel(ctx, channel, req)
 		if err == nil {
+			// Counting happens inside …OnChannel, which every path funnels
+			// through; recording again here would double-count one call.
 			return stream, channel, nil
 		}
 		lastErr = err
@@ -1010,6 +1020,11 @@ func (r *Registry) ChatCompletionStreamOnChannel(ctx context.Context, channelID 
 	if provider == nil {
 		return nil, fmt.Errorf("channel provider not found: %s", channelID)
 	}
+	// Same reason as the non-streaming path: the router often preselects the
+	// channel, so the daily cap must live here to be enforced at all.
+	if r.modelDailyCapReached(req.Model) {
+		return nil, r.modelDailyCapError(req.Model)
+	}
 	if r.budgetExhausted(channelID) {
 		return nil, fmt.Errorf("channel rate gate: 5h call budget exhausted for %s", channelID)
 	}
@@ -1022,6 +1037,7 @@ func (r *Registry) ChatCompletionStreamOnChannel(ctx context.Context, channelID 
 		r.releaseChannel(channelID)
 		return nil, err
 	}
+	r.recordModelDailyUse(req.Model)
 	return &gatedReadCloser{ReadCloser: stream, release: func() { r.releaseChannel(channelID) }}, nil
 }
 
@@ -1038,6 +1054,9 @@ func (g *gatedReadCloser) Close() error { g.once.Do(g.release); return g.ReadClo
 // rate gate. Provider failures are returned immediately to the normal model
 // fallback path; rate-gate exhaustion is returned as a distinct error.
 func (r *Registry) ChatCompletionOnModel(ctx context.Context, model string, req ChatCompletionRequest) (ChatCompletionResponse, string, error) {
+	if r.modelDailyCapReached(model) {
+		return ChatCompletionResponse{}, "", r.modelDailyCapError(model)
+	}
 	var lastErr error
 	seen := map[string]bool{}
 	for attempt := 0; attempt < 8; attempt++ {
@@ -1105,6 +1124,13 @@ func (r *Registry) ChatCompletionOnChannel(ctx context.Context, channelID string
 	if provider == nil {
 		return ChatCompletionResponse{}, fmt.Errorf("channel provider not found: %s", channelID)
 	}
+	// The main request path preselects a channel and calls this method
+	// directly, so the per-model daily cap has to be enforced here: hooking
+	// only the model-level helpers left the cap unenforced for every
+	// router-decided request.
+	if r.modelDailyCapReached(req.Model) {
+		return ChatCompletionResponse{}, r.modelDailyCapError(req.Model)
+	}
 	// A router-preselected channel bypasses PreferredChannelForModel, so the
 	// rolling 5h call budget has to be enforced here too. The error text keeps
 	// the "channel rate gate" prefix so callers fail over to another channel.
@@ -1116,7 +1142,11 @@ func (r *Registry) ChatCompletionOnChannel(ctx context.Context, channelID string
 	}
 	defer r.releaseChannel(channelID)
 	r.recordChannelCall(channelID)
-	return r.chatCompletionProvider(ctx, provider, req)
+	resp, err := r.chatCompletionProvider(ctx, provider, req)
+	if err == nil {
+		r.recordModelDailyUse(req.Model)
+	}
+	return resp, err
 }
 
 func (r *Registry) Resolve(name string) Provider {

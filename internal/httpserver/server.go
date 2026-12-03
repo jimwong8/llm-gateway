@@ -3028,7 +3028,42 @@ func hasSSEErrorEvent(b []byte) bool {
 // both here, before any SSE headers are written to the client, so the caller can
 // fail over to the next candidate model instead of delivering a dead or erroring
 // stream that the client sees as an interrupted response.
-func verifyStreamHasData(body io.ReadCloser, timeout time.Duration) (io.Reader, bool) {
+// prefixedReadCloser replays the first verified chunk and then streams the rest
+// of the upstream body, keeping the body's Close reachable.
+//
+// The previous version returned a bare io.MultiReader and the caller wrapped it
+// in io.NopCloser, so Close became a no-op and the upstream connection was
+// never released: every relayed stream leaked a socket.
+type prefixedReadCloser struct {
+	prefix io.Reader
+	body   io.ReadCloser
+	drain  bool // false when the body already returned its final error with the prefix
+}
+
+func (p *prefixedReadCloser) Read(b []byte) (int, error) {
+	if p.prefix != nil {
+		n, err := p.prefix.Read(b)
+		if err == io.EOF {
+			p.prefix = nil
+			if n > 0 {
+				return n, nil
+			}
+			if !p.drain {
+				return 0, io.EOF
+			}
+			return p.body.Read(b)
+		}
+		return n, err
+	}
+	if !p.drain {
+		return 0, io.EOF
+	}
+	return p.body.Read(b)
+}
+
+func (p *prefixedReadCloser) Close() error { return p.body.Close() }
+
+func verifyStreamHasData(body io.ReadCloser, timeout time.Duration) (io.ReadCloser, bool) {
 	type readResult struct {
 		n   int
 		err error
@@ -3042,17 +3077,18 @@ func verifyStreamHasData(body io.ReadCloser, timeout time.Duration) (io.Reader, 
 	select {
 	case res := <-ch:
 		if res.n == 0 && res.err == io.EOF {
+			body.Close()
 			return nil, false
 		}
 		if res.n > 0 && hasSSEErrorEvent(buf[:res.n]) {
 			body.Close()
 			return nil, false
 		}
-		parts := []io.Reader{bytes.NewReader(buf[:res.n])}
-		if res.err == nil {
-			parts = append(parts, body)
-		}
-		return io.MultiReader(parts...), true
+		return &prefixedReadCloser{
+			prefix: bytes.NewReader(buf[:res.n]),
+			body:   body,
+			drain:  res.err == nil,
+		}, true
 	case <-time.After(timeout):
 		body.Close()
 		return nil, false
@@ -3160,14 +3196,15 @@ func (s *Server) streamChatCompletion(w http.ResponseWriter, r *http.Request, re
 		if !ok {
 			slog.Warn("stream candidate returned empty body, trying next",
 				"attempt", i, "model", c.model, "reason", c.reason)
-			body.Close()
+			// verifyStreamHasData closes the body on every failure path; closing
+			// it again here would only mask a future regression.
 			if s.router != nil && s.router.CircuitBreaker() != nil {
 				s.router.CircuitBreaker().RecordFailure(c.model)
 			}
 			err = fmt.Errorf("empty upstream response from %s", c.model)
 			continue
 		}
-		body = io.NopCloser(verified)
+		body = verified
 		if s.router != nil && s.router.CircuitBreaker() != nil {
 			s.router.CircuitBreaker().RecordSuccess(c.model)
 		}
@@ -3195,7 +3232,9 @@ func (s *Server) streamChatCompletion(w http.ResponseWriter, r *http.Request, re
 	if usedModel != "" {
 		w.Header().Set("X-Route-Model", usedModel)
 	}
-	defer body.Close()
+	// Deferred through a closure: `body` is replaced by the idle-guarded wrapper
+	// below, and the wrapper is what has to stop its timer and close upstream.
+	defer func() { _ = body.Close() }()
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -3231,39 +3270,31 @@ func (s *Server) streamChatCompletion(w http.ResponseWriter, r *http.Request, re
 			chunkTimeout = time.Duration(sec) * time.Second
 		}
 	}
+	// One timer per stream instead of a goroutine (and a channel) per chunk.
+	// The guard is armed before the first read, so "upstream accepted the
+	// request and then never sent a byte" is covered too.
+	body = providers.NewIdleTimeoutReader(body, chunkTimeout)
 	for {
-		type readResult struct {
-			n   int
-			err error
-		}
-		readCh := make(chan readResult, 1)
-		go func() {
-			n, err := body.Read(buf)
-			readCh <- readResult{n, err}
-		}()
-		select {
-		case res := <-readCh:
-			if res.n > 0 {
-				if _, err := w.Write(buf[:res.n]); err != nil {
-					return
-				}
-				// 维护流尾窗口(最多 512B), 收尾时据此判断上游是否已给终止符
-				tail = append(tail, buf[:res.n]...)
-				if len(tail) > 512 {
-					tail = tail[len(tail)-512:]
-				}
-				flusher.Flush()
-			}
-			if res.err != nil {
-				sendDone()
+		n, rerr := body.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
 				return
 			}
-		case <-time.After(chunkTimeout):
-			slog.Warn("stream chunk timeout, aborting",
-				"timeout", chunkTimeout, "model", usedModel)
-			w.Write([]byte(fmt.Sprintf("data: {\"error\":{\"message\":\"upstream stream timeout after %ds\",\"type\":\"stream_timeout\"}}\n\n",
-				int(chunkTimeout.Seconds()))))
+			// 维护流尾窗口(最多 512B), 收尾时据此判断上游是否已给终止符
+			tail = append(tail, buf[:n]...)
+			if len(tail) > 512 {
+				tail = tail[len(tail)-512:]
+			}
 			flusher.Flush()
+		}
+		if rerr != nil {
+			if errors.Is(rerr, providers.ErrIdleTimeout) {
+				slog.Warn("stream chunk timeout, aborting",
+					"timeout", chunkTimeout, "model", usedModel)
+				w.Write([]byte(fmt.Sprintf("data: {\"error\":{\"message\":\"upstream stream timeout after %ds\",\"type\":\"stream_timeout\"}}\n\n",
+					int(chunkTimeout.Seconds()))))
+				flusher.Flush()
+			}
 			sendDone()
 			return
 		}
@@ -4338,6 +4369,25 @@ func internalError(w http.ResponseWriter, err error) {
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]any{"message": "resource not found", "type": "not_found_error"}})
+		return
+	}
+	// A per-model daily cap is a quota, not a server fault: answer 429 with the
+	// real reset time (next local midnight) so clients back off instead of
+	// retrying a 500. Handled here so the stream path gets the same answer.
+	if errors.Is(err, providers.ErrModelDailyCap) {
+		now := time.Now()
+		nextMidnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).Add(24 * time.Hour)
+		retryAfter := int(time.Until(nextMidnight).Seconds())
+		if retryAfter < 1 {
+			retryAfter = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": map[string]any{
+			"message":     err.Error(),
+			"type":        "rate_limit_error",
+			"code":        "model_daily_cap_reached",
+			"retry_after": retryAfter,
+		}})
 		return
 	}
 	// A local channel rate gate (max_concurrency / wait_timeout / no available

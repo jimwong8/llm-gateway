@@ -6,9 +6,12 @@ import (
 	"log/slog"
 	"math"
 	"math/rand"
+	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"llm-gateway/gateway/internal/contextbudget"
 	"llm-gateway/gateway/internal/providers"
@@ -101,8 +104,11 @@ type Router struct {
 	globalPolicy       Policy
 	prefixAffinity     map[string]string
 	prefixAffinityOn   bool
+	affinityAt         map[string]time.Time // local pin age; the map used to live forever
+	affinityTTL        time.Duration
 	affinityStore      func(family string) (string, bool) // cross-instance pin lookup
 	affinitySave       func(family, model string)         // cross-instance pin write
+	affinityDelete     func(family string)                // cross-instance pin removal
 	modelChannels      map[string][]string
 	directModels       map[string]bool
 	metrics            map[string]HistoricalMetrics
@@ -426,7 +432,19 @@ func (r *Router) Decide(req providers.ChatCompletionRequest) Decision {
 	if r.prefixAffinityOn && strings.TrimSpace(req.PrefixFamily) != "" {
 		r.affinityMu.RLock()
 		pinned := r.prefixAffinity[req.PrefixFamily]
+		at := r.affinityAt[req.PrefixFamily]
+		ttl := r.affinityTTL
 		r.affinityMu.RUnlock()
+		// Reading a pin must not renew it: the local map used to be permanent,
+		// so a pin outlived the 24h TTL the shared store applies and kept
+		// steering AUTO traffic at a model nobody intended to keep.
+		if pinned != "" && ttl > 0 && !at.IsZero() && time.Since(at) > ttl {
+			r.affinityMu.Lock()
+			delete(r.prefixAffinity, req.PrefixFamily)
+			delete(r.affinityAt, req.PrefixFamily)
+			r.affinityMu.Unlock()
+			pinned = ""
+		}
 		// Cross-instance: nginx round-robins 3 gateway processes, each with its
 		// own map. Consult the shared store when the local map misses.
 		if pinned == "" && r.affinityStore != nil {
@@ -1015,9 +1033,50 @@ func (r *Router) SetAffinityStore(load func(family string) (string, bool), save 
 	r.affinityStore = load
 	r.affinitySave = save
 }
+
+// SetAffinityDelete registers the cross-instance pin removal used by
+// ClearAffinity. Keeping it separate lets a caller wire only the Redis half.
+func (r *Router) SetAffinityDelete(del func(family string)) {
+	r.affinityDelete = del
+}
+
+// ClearAffinity drops a sticky pin in this process and in the shared store.
+//
+// The local map used to have no expiry at all: Redis dropped the pin after 24h
+// but the process kept routing to it until restart, so a stale model could
+// outlive the shared TTL indefinitely.
+func (r *Router) ClearAffinity(family string) {
+	family = strings.TrimSpace(family)
+	if family == "" {
+		return
+	}
+	r.affinityMu.Lock()
+	delete(r.prefixAffinity, family)
+	if r.affinityAt != nil {
+		delete(r.affinityAt, family)
+	}
+	r.affinityMu.Unlock()
+	if r.affinityDelete != nil {
+		r.affinityDelete(family)
+	}
+}
+
 func (r *Router) SetPrefixFamilyAffinity(on bool) {
 	if r.prefixAffinity == nil {
 		r.prefixAffinity = make(map[string]string)
+	}
+	if r.affinityAt == nil {
+		r.affinityAt = make(map[string]time.Time)
+	}
+	if r.affinityTTL <= 0 {
+		// Mirror the 24h TTL the Redis half applies, so both sides expire
+		// together. Override with PREFIX_FAMILY_AFFINITY_TTL_HOURS.
+		r.affinityTTL = 24 * time.Hour
+		if v := strings.TrimSpace(os.Getenv("PREFIX_FAMILY_AFFINITY_TTL_HOURS")); v != "" {
+			if h, err := strconv.ParseFloat(v, 64); err == nil && h > 0 {
+				r.affinityTTL = time.Duration(h * float64(time.Hour))
+			}
+		}
 	}
 	r.prefixAffinityOn = on
 }
@@ -1061,10 +1120,18 @@ func (r *Router) prefixAffinityPin(family, provider string) string {
 	r.affinityMu.Lock()
 	defer r.affinityMu.Unlock()
 	if p, ok := r.prefixAffinity[family]; ok {
-		return p
+		at := r.affinityAt[family]
+		if r.affinityTTL <= 0 || at.IsZero() || time.Since(at) <= r.affinityTTL {
+			return p
+		}
+		// Expired entry: fall through and re-pin with a fresh timestamp.
 	}
 	if provider != "" {
 		r.prefixAffinity[family] = provider
+		if r.affinityAt == nil {
+			r.affinityAt = make(map[string]time.Time)
+		}
+		r.affinityAt[family] = time.Now()
 		if r.affinitySave != nil {
 			r.affinitySave(family, provider)
 		}

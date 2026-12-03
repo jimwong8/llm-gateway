@@ -258,6 +258,11 @@ func main() {
 					_ = rdb.HSet(ctx, "llm:auto_affinity", family, model).Err()
 					_ = rdb.Expire(ctx, "llm:auto_affinity", 24*time.Hour).Err()
 				})
+			modelRouter.SetAffinityDelete(func(family string) {
+				ctx, cancel := context.WithTimeout(ctxA, 300*time.Millisecond)
+				defer cancel()
+				_ = rdb.HDel(ctx, "llm:auto_affinity", family).Err()
+			})
 		}
 		slog.Info("prefix family affinity enabled: sticky AUTO routing active")
 	}
