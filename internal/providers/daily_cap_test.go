@@ -71,3 +71,38 @@ func TestModelDailyCapErrorMatchesSentinel(t *testing.T) {
 		t.Fatal("cap error must not match unrelated errors")
 	}
 }
+
+func TestModelDailyUsageReportsUsedAndReset(t *testing.T) {
+	r := &Registry{modelCaps: map[string]int{"b": 5, "a": 10}, dailyCounts: map[string]int{}}
+	r.recordModelDailyUse("a")
+	r.recordModelDailyUse("a")
+
+	usage := r.ModelDailyUsage()
+	if len(usage) != 2 {
+		t.Fatalf("want 2 entries, got %d", len(usage))
+	}
+	// Sorted by model so the endpoint output is stable.
+	if usage[0].Model != "a" || usage[1].Model != "b" {
+		t.Fatalf("not sorted: %+v", usage)
+	}
+	if usage[0].Used != 2 || usage[0].Cap != 10 {
+		t.Fatalf("unexpected usage for a: %+v", usage[0])
+	}
+	if usage[1].Used != 0 || usage[1].Cap != 5 {
+		t.Fatalf("unexpected usage for b: %+v", usage[1])
+	}
+	if usage[0].ResetAt <= time.Now().Unix() {
+		t.Fatalf("reset_at must be in the future, got %d", usage[0].ResetAt)
+	}
+}
+
+func TestModelDailyUsageEmptyWhenUnconfigured(t *testing.T) {
+	r := &Registry{}
+	if got := r.ModelDailyUsage(); len(got) != 0 {
+		t.Fatalf("want empty, got %v", got)
+	}
+	var nilRegistry *Registry
+	if got := nilRegistry.ModelDailyUsage(); len(got) != 0 {
+		t.Fatalf("nil registry must return empty, got %v", got)
+	}
+}

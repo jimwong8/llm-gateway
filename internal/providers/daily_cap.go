@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -124,6 +125,36 @@ func (e *modelDailyCapError) Error() string {
 }
 
 func (e *modelDailyCapError) Is(target error) bool { return target == ErrModelDailyCap }
+
+// ModelDailyUsage is the read-only view of the per-model daily cap, used by the
+// admin endpoint and by operators asking "how close is this free tier to its
+// account-level day limit".
+type ModelDailyUsage struct {
+	Model   string `json:"model"`
+	Used    int    `json:"used"`
+	Cap     int    `json:"cap"`
+	ResetAt int64  `json:"reset_at"` // unix seconds, next local midnight
+}
+
+// ModelDailyUsage lists every configured cap with its current consumption.
+func (r *Registry) ModelDailyUsage() []ModelDailyUsage {
+	if r == nil || len(r.modelCaps) == 0 {
+		return []ModelDailyUsage{}
+	}
+	now := time.Now()
+	nextMidnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).Add(24 * time.Hour)
+	out := make([]ModelDailyUsage, 0, len(r.modelCaps))
+	for model, capN := range r.modelCaps {
+		out = append(out, ModelDailyUsage{
+			Model:   model,
+			Used:    r.modelDailyUsed(model),
+			Cap:     capN,
+			ResetAt: nextMidnight.Unix(),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Model < out[j].Model })
+	return out
+}
 
 // dailyCapEnv reads the cap configuration once per registry.
 func dailyCapEnv() map[string]int {

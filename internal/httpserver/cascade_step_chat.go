@@ -284,6 +284,10 @@ func (s *Server) chatCompletionsCascadeStep(w http.ResponseWriter, r *http.Reque
 // collectStreamContent drains an upstream OpenAI-style SSE body, appending each
 // content/reasoning delta to buf. blanks, [DONE] and non-data lines are skipped.
 func (s *Server) collectStreamContent(body io.ReadCloser, buf *strings.Builder) error {
+	// An upstream that accepts the request and then goes quiet used to block
+	// this drain until the step's context expired, turning a 3s stall into a
+	// multi-minute cascade. The idle guard fails the drain fast instead.
+	body = providers.NewIdleTimeoutReader(body, streamChunkTimeout())
 	sc := bufio.NewScanner(body)
 	sc.Buffer(make([]byte, 64*1024), 1024*1024)
 	for sc.Scan() {

@@ -387,6 +387,7 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc("/admin/long-context/health", s.requireAdmin(s.adminLongContextHealth))
 	}
 	mux.HandleFunc("/admin/health", s.requireAdmin(s.adminHealth))
+	mux.HandleFunc("/admin/model-caps", s.requireAdmin(s.adminModelCaps))
 	mux.HandleFunc("/admin/council/learner", s.requireAdmin(s.adminCouncilLearner))
 	mux.HandleFunc("/admin/council/probe", s.requireAdmin(s.adminCouncilProbe))
 	mux.HandleFunc("/admin/council/feedback", s.requireAdmin(s.adminCouncilFeedback))
@@ -686,7 +687,6 @@ func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
 				token = strings.TrimSpace(auth[7:])
 			}
 		}
-		fmt.Printf("DEBUG requireAdmin: tokenlen=%d adminkeylen=%d equal=%v\n", len(token), len(s.cfg.AdminAPIKey), token == s.cfg.AdminAPIKey)
 		if token == "" || subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.AdminAPIKey)) != 1 {
 			lang := i18n.LangFromContext(r.Context())
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": map[string]any{"message": i18n.T(lang, "authentication_required"), "type": "authentication_error"}})
@@ -856,6 +856,22 @@ func (s *Server) healthz(w http.ResponseWriter, _ *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "service": s.cfg.AppName, "env": s.cfg.AppEnv, "mock_mode": s.cfg.MockMode, "cache": cacheStatus, "audit": auditStatus, "semantic_cache": semanticStatus, "memory": memoryStatus, "billing": billingStatus, "time": time.Now().UTC().Format(time.RFC3339)})
+}
+
+// adminModelCaps reports how much of each model's daily quota is left. Free
+// tiers are metered per account per day, so "ernie 123/600" is the number an
+// operator needs before deciding whether to widen the pool.
+func (s *Server) adminModelCaps(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, r)
+		return
+	}
+	if s.providers == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "provider registry unavailable"})
+		return
+	}
+	usage := s.providers.ModelDailyUsage()
+	writeJSON(w, http.StatusOK, map[string]any{"count": len(usage), "models": usage})
 }
 
 func (s *Server) adminHealth(w http.ResponseWriter, r *http.Request) {
@@ -3154,26 +3170,9 @@ func (s *Server) streamChatCompletion(w http.ResponseWriter, r *http.Request, re
 			// channel returning 429). Return 429 with Retry-After to the client
 			// directly instead of walking the rest of the candidate list and
 			// ending on the router's fallback model.
-			errStr := modelErr.Error()
-			if isChannelThrottleError(errStr) {
-				retryAfter := 30
-				if idx := strings.Index(errStr, `retry_after":`); idx >= 0 {
-					digits := ""
-					for _, ch := range errStr[idx+len(`retry_after":`):] {
-						if ch >= '0' && ch <= '9' {
-							digits += string(ch)
-						} else {
-							break
-						}
-					}
-					if digits != "" {
-						if v, perr := strconv.Atoi(digits); perr == nil && v > 0 {
-							retryAfter = v
-						}
-					}
-				}
+			if isChannelThrottleError(modelErr.Error()) {
 				rateLimitErr = modelErr
-				rateLimitRetryAfter = retryAfter
+				rateLimitRetryAfter = retryAfterSeconds(modelErr, 30)
 				err = modelErr
 				continue
 			}
@@ -3264,12 +3263,7 @@ func (s *Server) streamChatCompletion(w http.ResponseWriter, r *http.Request, re
 			flusher.Flush()
 		}
 	}
-	chunkTimeout := 30 * time.Second
-	if v := os.Getenv("STREAM_CHUNK_TIMEOUT_SEC"); v != "" {
-		if sec, err := strconv.Atoi(v); err == nil && sec > 0 {
-			chunkTimeout = time.Duration(sec) * time.Second
-		}
-	}
+	chunkTimeout := streamChunkTimeout()
 	// One timer per stream instead of a goroutine (and a channel) per chunk.
 	// The guard is armed before the first read, so "upstream accepted the
 	// request and then never sent a byte" is covered too.
